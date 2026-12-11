@@ -112,7 +112,7 @@ async function auth(req, res, next) {
 }
 const ownerOnly = (req, res, next) => (req.role === 'owner' ? next() : bad(res, 'Owner only', 403));
 const stockApi = registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notifyOwners, dayKey });
-registerInsights(app, { col, auth, ownerOnly, wrap, getItems });
+registerInsights(app, { col, auth, ownerOnly, wrap, getItems, bizDay: () => bizDay() });
 
 /* ---------------- public: customer QR menu ---------------- */
 app.get('/api/menu', wrap(async (req, res) => {
@@ -184,10 +184,10 @@ app.get('/api/state', auth, wrap(async (req, res) => {
   // Today's takings, owner only (staff don't see revenue).
   let today = null;
   if (req.role === 'owner') {
-    const [agg] = await col('sales').aggregate([{ $match: { day: dayKey() } }, { $group: { _id: null, total: { $sum: '$total' }, bills: { $sum: 1 }, cash: { $sum: { $cond: [{ $eq: ['$method', 'Cash'] }, '$total', 0] } }, upi: { $sum: { $cond: [{ $eq: ['$method', 'UPI'] }, '$total', 0] } } } }]).toArray();
+    const [agg] = await col('sales').aggregate([{ $match: { day: ds.day } }, { $group: { _id: null, total: { $sum: '$total' }, bills: { $sum: 1 }, cash: { $sum: { $cond: [{ $eq: ['$method', 'Cash'] }, '$total', 0] } }, upi: { $sum: { $cond: [{ $eq: ['$method', 'UPI'] }, '$total', 0] } } } }]).toArray();
     today = { total: agg?.total || 0, bills: agg?.bills || 0, cash: agg?.cash || 0, upi: agg?.upi || 0 };
     // Cash taken since the latest Open/Reopen: what tonight's cash check adds to the opening cash.
-    today.cashSinceOpen = o ? await cashSince(dayKey(), o.at) : today.cash;
+    today.cashSinceOpen = o ? await cashSince(ds.day, o.at) : today.cash;
   }
   res.json({
     role: req.role,
@@ -243,6 +243,9 @@ app.post('/api/tables/:t/send', auth, requireOpen(), wrap(async (req, res) => {
   res.json({ ok: true, count: Object.values(fresh).reduce((a, q) => a + q, 0) });
 }));
 
+// Old screens (opened before the update) still call DELETE: ask them to reload.
+app.delete('/api/tables/:t', auth, (req, res) => bad(res, 'The app was updated. Please reload the page and try again.', 409));
+
 // Clearing a bill needs a reason. Every clear is kept in "voids", shown in the report,
 // and the owner's phone is told, so money can't disappear without a trace.
 app.post('/api/tables/:t/clear', auth, requireOpen(), wrap(async (req, res) => {
@@ -258,7 +261,7 @@ app.post('/api/tables/:t/clear', auth, requireOpen(), wrap(async (req, res) => {
     return { id, name: it.name, price: it.price, qty, sent: Math.min(qty, tb.sent?.[id] || 0) };
   });
   const now = new Date();
-  const v = { table: t, lines, total: lines.reduce((a, l) => a + l.price * l.qty, 0), reason, by: req.role, at: now.getTime(), day: dayKey(now), opened: tb.opened || null };
+  const v = { table: t, lines, total: lines.reduce((a, l) => a + l.price * l.qty, 0), reason, by: req.role, at: now.getTime(), day: req.day || dayKey(now), opened: tb.opened || null };
   await col('voids').insertOne(v);
   await broadcast();
   if (v.total) await notifyOwners(col, {
@@ -279,7 +282,7 @@ app.post('/api/tables/:t/settle', auth, requireOpen(), wrap(async (req, res) => 
     return { id, name: it.name, cat: it.cat, price: it.price, cost: it.cost ?? null, qty };
   });
   const now = new Date();
-  const sale = { table: t, lines, total: lines.reduce((a, l) => a + l.price * l.qty, 0), method, at: now.getTime(), day: dayKey(now), by: req.role };
+  const sale = { table: t, lines, total: lines.reduce((a, l) => a + l.price * l.qty, 0), method, at: now.getTime(), day: req.day || dayKey(now), by: req.role };
   const ins = await col('sales').insertOne(sale);
   await stockApi.deductForSale(lines, String(ins.insertedId), req.role);
   await broadcast();
@@ -346,7 +349,7 @@ app.post('/api/day/close', auth, wrap(async (req, res) => {
   if (!(counted >= 0 && counted <= 10000000)) return bad(res, 'Enter the cash in the drawer');
   if (!(float >= 0 && float <= 1000000)) return bad(res, 'Bad opening cash');
   const note = String(req.body?.note || '').trim().slice(0, 200);
-  const day = dayKey();
+  const day = ds.day;
   const sales = await col('sales').find({ day }).toArray();
   const sum = summarize(sales);
   const cashSales = await cashSince(day, opened.at);
@@ -396,15 +399,27 @@ app.post('/api/push/test', auth, ownerOnly, wrap(async (req, res) => {
 
 /* ---------------- owner: report ---------------- */
 // Day status: 'not-open' (morning, before Open cafe) → 'open' → 'closed' (after Close cafe; owner can reopen).
-async function dayState(day = dayKey()) {
-  const [opening, closing] = await Promise.all([latestOpening(day), latestClosing(day)]);
+// "day" is the business day: a cafe opened today and still open after 12 midnight stays on
+// today's day (billing, cash check, report) until Close cafe, for up to 20 hours after opening.
+const LATE_MS = 20 * 60 * 60 * 1000;
+async function dayState() {
+  const today = dayKey();
+  const [lastOpen, lastClose] = await Promise.all([
+    col('openings').find().sort({ at: -1 }).limit(1).next(),
+    col('closings').find().sort({ at: -1 }).limit(1).next(),
+  ]);
+  if (lastOpen && lastOpen.day !== today && (!lastClose || lastOpen.at > lastClose.at) && Date.now() - lastOpen.at < LATE_MS) {
+    return { status: 'open', day: lastOpen.day, opening: lastOpen, closing: null };
+  }
+  const [opening, closing] = await Promise.all([latestOpening(today), latestClosing(today)]);
   const status = opening && (!closing || opening.at > closing.at) ? 'open' : closing ? 'closed' : 'not-open';
-  return { status, opening, closing };
+  return { status, day: today, opening, closing };
 }
+const bizDay = async () => (await dayState()).day;
 // Billing, QR orders and settling only work while the cafe is open.
 function requireOpen(customer = false) {
   return (req, res, next) => dayState().then((ds) => {
-    if (ds.status === 'open') return next();
+    if (ds.status === 'open') { req.day = ds.day; return next(); }
     if (customer) return bad(res, 'Sorry, the cafe is closed right now.', 423);
     bad(res, ds.status === 'closed' ? 'The cafe is closed for today.' + (req.role === 'owner' ? ' Reopen it to bill again.' : ' Ask the owner to reopen.') : 'Open the cafe first (Open cafe on the Tables screen).', 423);
   }, next);
@@ -423,13 +438,13 @@ async function buildReport(day) {
 }
 
 app.get('/api/report', auth, ownerOnly, wrap(async (req, res) => {
-  const day = /^\d{4}-\d{2}-\d{2}$/.test(req.query.day || '') ? req.query.day : dayKey();
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(req.query.day || '') ? req.query.day : await bizDay();
   const st = await getSettings();
   res.json({ ...(await buildReport(day)), wa: st.wa, waAuto: whatsappConfigured() });
 }));
 
 app.post('/api/report/send', auth, ownerOnly, wrap(async (req, res) => {
-  const day = dayKey();
+  const day = await bizDay();
   const [rep, st] = await Promise.all([buildReport(day), getSettings()]);
   const result = await sendWhatsApp(st.wa, rep.text);
   await col('settings').updateOne({ _id: 'cafe' }, { $set: { lastReport: day } });

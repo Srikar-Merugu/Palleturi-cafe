@@ -323,7 +323,7 @@ function dayBanner() {
     return `<div class="day-banner closed">${ico('power', 20)}<div><b>Cafe closed today at ${timeStr(new Date(c.at))}</b> by ${c.by} · cash ${rs(c.counted)}${d === undefined ? '' : ` · <span class="${d < 0 ? 'neg' : ''}">${diffText(d)}</span>`}<div class="sub">Billing and QR orders are locked${role === 'owner' ? ' until you reopen.' : '. Ask the owner to reopen if needed.'}</div></div></div>`;
   }
   if (S.dayStatus === 'open' && o) return `<div class="day-banner open">${ico('sun', 20)}<div><b>${o.reopen ? 'Reopened' : 'Open since'} ${o.reopen ? 'at ' : ''}${timeStr(new Date(o.at))}</b> · ${o.reopen ? 'cash in drawer' : 'opening cash'} ${rs(o.float)} · by ${o.by}</div></div>`;
-  return `<div class="day-banner start">${ico('sun', 24)}<div class="txt"><b>Good morning! Open the cafe to start the day</b><div class="sub">Count the change in the cash drawer — tonight’s cash check uses it.</div></div>
+  return `<div class="day-banner start">${ico('sun', 24)}<div class="txt"><b>${(h => h < 12 ? 'Good morning!' : h < 17 ? 'Good afternoon!' : 'Good evening!')(new Date().getHours())} Open the cafe to start the day</b><div class="sub">Count the change in the cash drawer — tonight’s cash check uses it.</div></div>
     <button class="btn gold" data-act="open-day">Open cafe</button></div>`;
 }
 
@@ -734,7 +734,7 @@ function openPay(t, method) {
   const tb = S.tables[t]; const total = tb ? linesTotal(tb.lines) : 0;
   if (!total) return toast('Bill is empty');
   payTotal = total;
-  const head = `<div class="sub">${tname(t)} · ${linesCount(tb.lines)} items</div><div class="big">${rs(total)}</div>`;
+  const head = `<div class="sub">${tname(t)} · ${linesCount(tb.lines)} item${linesCount(tb.lines) === 1 ? '' : 's'}</div><div class="big">${rs(total)}</div>`;
   if (method === 'UPI') {
     const upi = S.settings.upi;
     $('#modal').innerHTML = `

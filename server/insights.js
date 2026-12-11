@@ -19,12 +19,13 @@ function itemTotals(sales) {
   return m;
 }
 
-function registerInsights(app, { col, auth, ownerOnly, wrap, getItems }) {
+function registerInsights(app, { col, auth, ownerOnly, wrap, getItems, bizDay }) {
   app.get('/api/insights', auth, ownerOnly, wrap(async (req, res) => {
     const range = SPAN[req.query.range] ? req.query.range : 'day';
-    const today = dayKey();
+    // After midnight while still open, "today" is the day the cafe opened.
+    const cal = dayKey(), today = bizDay ? await bizDay() : cal;
     let end = DAY_RE.test(req.query.day || '') ? req.query.day : today;
-    if (end > today) end = today;
+    if (end > cal) end = cal;
     const n = SPAN[range];
     const start = shift(end, -(n - 1));
     const pEnd = shift(start, -1), pStart = shift(pEnd, -(n - 1));
