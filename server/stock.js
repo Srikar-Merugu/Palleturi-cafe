@@ -36,17 +36,34 @@ function registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notify
     for (const it of items) await col('items').updateOne({ _id: it._id }, { $set: stockDefaults(it._id, it.cat) });
   }
 
-  async function addMove(m, session) {
-    const now = new Date();
+  async function addMove(m, session, at) {
+    const now = at ? new Date(at) : new Date();
     await col('stock_moves').insertOne({ ...m, at: now.getTime(), day: dayKey(now) }, { session });
   }
   const findItem = (id) => (typeof id === 'string' && /^[\w-]{1,40}$/.test(id) ? col('items').findOne({ _id: id, deleted: { $ne: true } }) : null);
   const int = (v) => (v === '' || v === null || v === undefined ? NaN : Number.isFinite(Number(v)) ? Math.round(Number(v)) : NaN);
   const money = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
+  function parseAt(v) {
+    if (v === undefined || v === null || v === '') return null;
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
+    const s = String(v).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+      const now = new Date();
+      const [y, m, d] = s.split('-').map(Number);
+      const dt = new Date(y, m - 1, d, now.getHours(), now.getMinutes(), now.getSeconds());
+      return Number.isFinite(dt.getTime()) ? dt.getTime() : NaN;
+    }
+    const ts = Date.parse(s);
+    return Number.isFinite(ts) && ts > 0 ? ts : NaN;
+  }
 
   // Called inside the settle transaction: reduce stock once per paid bill.
   // Returns the low / out alerts; the caller sends them after the bill is saved.
   async function deductForSale(lines, ref, w, session) {
+    if (ref) {
+      const dup = await col('stock_moves').findOne({ ref, type: 'sale' }, { session });
+      if (dup) return [];
+    }
     const now = new Date(), alerts = [], moves = [];
     for (const l of lines) {
       const it = await col('items').findOneAndUpdate({ _id: l.id, track: true, stock: { $type: 'number' } }, { $inc: { stock: -l.qty } }, { returnDocument: 'after', session });
@@ -58,6 +75,23 @@ function registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notify
     }
     if (moves.length) await col('stock_moves').insertMany(moves, { session });
     return alerts;
+  }
+
+  // Restore stock once when a completed sale is refunded/cancelled.
+  async function restoreForRefund(lines, ref, w, session, reason = 'Refund') {
+    if (ref) {
+      const dup = await col('stock_moves').findOne({ ref, type: 'refund' }, { session });
+      if (dup) return [];
+    }
+    const now = new Date(), moves = [];
+    for (const l of lines) {
+      const it = await col('items').findOneAndUpdate({ _id: l.id, track: true, stock: { $type: 'number' } }, { $inc: { stock: l.qty } }, { returnDocument: 'after', session });
+      if (!it) continue;
+      const before = it.stock - l.qty;
+      moves.push({ item: l.id, name: it.name, qty: l.qty, type: 'refund', reason, ref, ...w, before, after: it.stock, at: now.getTime(), day: dayKey(now) });
+    }
+    if (moves.length) await col('stock_moves').insertMany(moves, { session });
+    return moves;
   }
   async function sendAlerts(alerts) {
     if (!alerts || !alerts.length) return;
@@ -81,8 +115,8 @@ function registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notify
     return items.filter((i) => i.stock <= i.lowAt).map((i) => ({ name: i.name, stock: i.stock, unit: i.unit }));
   }
 
-  // Delivery / purchase. Packets × pieces-per-packet + loose pieces.
-  // Cost: price per packet, or the total paid for this delivery. Used by the Add button and when a new product is created.
+  // Delivery / purchase. Packets × pieces-per-packet + loose pieces, or direct quantity.
+  // Cost: price per packet/unit, or the total paid for this delivery.
   function parsePurchase(b, it) {
     const packs = b.packs === undefined || b.packs === '' ? 0 : int(b.packs);
     const packSize = b.packSize === undefined || b.packSize === '' ? (it.packSize || 0) : int(b.packSize);
@@ -91,7 +125,6 @@ function registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notify
     if (!(packSize >= 0 && packSize <= 1000)) return { error: 'Bad pieces per packet' };
     if (!(loose >= 0 && loose <= 100000)) return { error: 'Bad number of loose pieces' };
     if (packs > 0 && !packSize) return { error: 'Enter how many pieces are in one packet' };
-    // Old screens send qty directly.
     const qty = b.qty !== undefined && b.packs === undefined && b.loose === undefined ? int(b.qty) : packs * packSize + loose;
     if (!(qty > 0 && qty <= 100000)) return { error: 'Enter how many came in' };
     const packPrice = money(b.packPrice);
@@ -99,8 +132,11 @@ function registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notify
     let bill = money(b.billAmount);
     if (bill !== null && !(bill >= 0 && bill <= 10000000)) return { error: 'Bad amount' };
     if (bill === null && packPrice !== null && packSize > 0) bill = Math.round((packs * packPrice + (loose * packPrice) / packSize) * 100) / 100;
+    else if (bill === null && packPrice !== null && packSize === 0) bill = Math.round(qty * packPrice * 100) / 100;
     const cost = bill !== null && bill > 0 ? Math.round((bill / qty) * 100) / 100 : null;
-    return { qty, packs, packSize, loose, packPrice, bill, cost, supplier: String(b.supplier || '').trim().slice(0, 60) };
+    const at = parseAt(b.purchaseDate ?? b.at);
+    if (Number.isNaN(at)) return { error: 'Bad purchase date' };
+    return { qty, packs, packSize, loose, packPrice, bill, cost, at, supplier: String(b.supplier || '').trim().slice(0, 60) };
   }
   async function receive(it, p, w, session, reason = 'Purchase') {
     const set = { stock: { $add: [{ $ifNull: ['$stock', 0] }, p.qty] }, track: true };
@@ -109,7 +145,7 @@ function registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notify
     if (p.packPrice !== null) set.packPrice = p.packPrice;
     else if (p.cost !== null && (p.packSize || it.packSize) > 0) set.packPrice = Math.round(p.cost * (p.packSize || it.packSize) * 100) / 100;
     const after = await col('items').findOneAndUpdate({ _id: it._id }, [{ $set: set }], { returnDocument: 'after', session });
-    await addMove({ item: it._id, name: it.name, qty: p.qty, type: 'in', reason, packs: p.packs, packSize: p.packSize, loose: p.loose, packPrice: p.packPrice, supplier: p.supplier, bill: p.bill, cost: p.cost, ...w, before: after.stock - p.qty, after: after.stock }, session);
+    await addMove({ item: it._id, name: it.name, qty: p.qty, type: 'in', reason, packs: p.packs, packSize: p.packSize, loose: p.loose, packPrice: p.packPrice, supplier: p.supplier, bill: p.bill, cost: p.cost, ...w, before: after.stock - p.qty, after: after.stock }, session, p.at);
     return after;
   }
 
@@ -143,16 +179,18 @@ function registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notify
     res.json({ ok: true, stock: after.stock, added: p.qty });
   }));
 
-  // Shelf count: set the real number, record the difference (missing / extra) and why.
+  // Shelf count / stock correction: set the real number, record the difference and why.
   app.post('/api/stock/:id/count', auth, ownerOnly, wrap(async (req, res) => {
     const it = await findItem(req.params.id); if (!it) return bad(res, 'Unknown item', 404);
     const actual = int(req.body?.actual);
-    if (!(actual >= 0 && actual <= 100000)) return bad(res, 'Enter the number on the shelf');
+    if (!(actual >= 0 && actual <= 100000)) return bad(res, 'Enter the actual available quantity');
+    const at = parseAt(req.body?.at ?? req.body?.dateTime);
+    if (Number.isNaN(at)) return bad(res, 'Bad date and time');
     const note = String(req.body?.reason || '').trim().slice(0, 120);
     const r = await withTxn(async (s) => {
       const prev = await col('items').findOneAndUpdate({ _id: it._id }, { $set: { stock: actual, track: true } }, { returnDocument: 'before', session: s });
       const expected = typeof prev.stock === 'number' ? prev.stock : null;
-      await addMove({ item: it._id, name: it.name, qty: expected === null ? actual : actual - expected, type: 'count', reason: note || 'Shelf count', expected, actual, ...who(req), before: expected, after: actual }, s);
+      await addMove({ item: it._id, name: it.name, qty: expected === null ? actual : actual - expected, type: 'count', reason: note || 'Stock correction', expected, actual, ...who(req), before: expected, after: actual }, s, at);
       return expected;
     });
     await broadcast();
@@ -190,7 +228,7 @@ function registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notify
     res.json({ ok: true });
   }));
 
-  return { migrate, deductForSale, sendAlerts, available, lowStockList, parsePurchase, receive };
+  return { migrate, deductForSale, restoreForRefund, sendAlerts, available, lowStockList, parsePurchase, receive };
 }
 
 module.exports = { registerStock, stockDefaults, status, isOut };

@@ -73,6 +73,7 @@ async function setup() {
   await stockApi.migrate();
   await col('stock_moves').createIndex({ item: 1, at: -1 });
   await col('stock_moves').createIndex({ at: -1 });
+  await col('stock_moves').createIndex({ ref: 1, item: 1, type: 1 }, { unique: true, partialFilterExpression: { type: { $in: ['sale', 'refund'] }, ref: { $type: 'string' } } });
   await col('settings').updateOne(
     { _id: 'cafe' },
     { $setOnInsert: { upi: '', wa: '919398895450', ownerPin: process.env.OWNER_PIN || '1234', staffPin: process.env.STAFF_PIN || '0000', lastReport: '', lastAutoReport: '' } },
@@ -720,8 +721,8 @@ app.post('/api/items', auth, ownerOnly, wrap(async (req, res) => {
     const low = Math.round(Number(st.lowAt ?? doc.lowAt));
     if (!(low >= 0 && low <= 100000)) return bad(res, 'Bad low-stock alert');
     doc.lowAt = low;
-    if (Number(st.packs) > 0 || Number(st.loose) > 0) {
-      purchase = stockApi.parsePurchase({ packs: st.packs, packSize: size, loose: st.loose, packPrice: st.packPrice, supplier: st.supplier }, doc);
+    if (Number(st.packs) > 0 || Number(st.loose) > 0 || Number(st.qty) > 0) {
+      purchase = stockApi.parsePurchase({ qty: st.qty, packs: st.packs, packSize: size, loose: st.loose, packPrice: st.packPrice, supplier: st.supplier }, doc);
       if (purchase.error) return bad(res, purchase.error);
     } else if (st.packPrice !== undefined && st.packPrice !== '' && st.packPrice !== null) {
       const pp = Number(st.packPrice);

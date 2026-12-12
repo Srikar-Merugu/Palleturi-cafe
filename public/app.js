@@ -125,12 +125,14 @@ function pushBanner() {
 
 
 /* ---------------- stock (owner) ---------------- */
-let STK = null, stockTab = 'items', stockFilter = 'all', stockQ = '', stkItem = null, stkMoves = null;
-const STATUS_LABEL = { ok: 'In stock', low: 'Low', out: 'Out', unset: 'Not counted', untracked: 'Not tracked' };
-const MOVE_LABEL = { in: 'Added', sale: 'Sold', count: 'Counted', remove: 'Removed' };
+let STK = null, stockTab = 'items', stockFilter = 'all', stockQ = '', stkItem = null, stkMoves = null, stkMode = 'in';
+const STATUS_LABEL = { ok: 'In Stock', low: 'Low Stock', out: 'Out of Stock', unset: 'Stock Not Set', untracked: 'Stock Not Set' };
+const MOVE_LABEL = { in: 'Purchased', sale: 'Sold', count: 'Stock Correction', remove: 'Removed', refund: 'Refund' };
 // "39 pcs" → "1 packet + 19 pcs" when the item is bought in packets.
 const inPacks = i => i.packSize > 0 && i.stock > 0 ? `${Math.floor(i.stock / i.packSize)} ${esc(i.packName || 'pack')}${Math.floor(i.stock / i.packSize) === 1 ? '' : 's'}${i.stock % i.packSize ? ` + ${i.stock % i.packSize}` : ''}` : '';
 const fmtQty = (n, unit) => `${n} ${unit}`;
+const todayDateStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const nowDateTimeStr = () => { const d = new Date(); return `${todayDateStr()}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 const agoDays = ts => { if (!ts) return 'never'; const d = Math.floor((Date.now() - ts) / 86400000); return d <= 0 ? 'today' : d === 1 ? 'yesterday' : d + ' days ago'; };
 const whenStr = ts => { const d = new Date(ts); return dayKey(d) === dayKey() ? timeStr(d) : d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) + ', ' + timeStr(d); };
 async function loadStock() { try { STK = await api('/api/stock'); if (stkItem) stkItem = STK.items.find(i => i.id === stkItem.id) || null; } catch (e) { toast(e.message); } }
@@ -139,130 +141,194 @@ function viewStock() {
   if (!STK) return `<div class="page-head"><h1>Stock</h1></div><p class="sub">Loading…</p>`;
   const tracked = STK.items.filter(i => i.track);
   const n = s => tracked.filter(i => i.status === s).length;
+  const unsetCount = STK.items.filter(i => !i.track || i.status === 'unset').length;
   const value = tracked.reduce((a, i) => a + (i.cost && i.stock > 0 ? i.cost * i.stock : 0), 0);
   const q = stockQ.trim().toLowerCase();
-  const list = STK.items.filter(i => (stockFilter === 'all' ? i.track : stockFilter === 'untracked' ? !i.track : i.track && i.status === stockFilter) && (!q || i.name.toLowerCase().includes(q)));
+  const list = STK.items.filter(i => {
+    const matchF = stockFilter === 'all' ? true
+      : stockFilter === 'unset' ? (!i.track || i.status === 'unset')
+      : (i.track && i.status === stockFilter);
+    return matchF && (!q || i.name.toLowerCase().includes(q));
+  });
   const chip = (id, label, count) => `<button data-act="stk-filter" data-f="${id}" class="${stockFilter === id ? 'on' : ''}">${label}${count ? `<span class="cnt">${count}</span>` : ''}</button>`;
   const head = `
     <div class="page-head">
-      <div><h1>Stock</h1><div class="sub">Packaged items: cigarettes, cool drinks, biscuits, cookies…</div></div>
+      <div><h1>Stock</h1><div class="sub">Simple stock management: record purchases or correct current stock</div></div>
       <div class="head-r">
         <div class="seg">
           <button data-act="stk-tab" data-tab="items" class="${stockTab === 'items' ? 'on' : ''}">Items</button>
           <button data-act="stk-tab" data-tab="purchases" class="${stockTab === 'purchases' ? 'on' : ''}">Purchases</button>
-          <button data-act="stk-tab" data-tab="history" class="${stockTab === 'history' ? 'on' : ''}">Adjustments</button>
+          <button data-act="stk-tab" data-tab="history" class="${stockTab === 'history' ? 'on' : ''}">History</button>
         </div>
         <button class="btn gold" data-act="add-item">${ico('plus', 16)} New product</button>
       </div>
     </div>
     <div class="kpis">
-      <div class="kpi"><div class="ico">${ico('box')}</div><div><div class="k">Items tracked</div><b>${tracked.length}</b></div></div>
-      <div class="kpi ${n('low') ? 'hot' : ''}"><div class="ico">${ico('bell')}</div><div><div class="k">Running low</div><b>${n('low')}</b></div></div>
+      <div class="kpi"><div class="ico">${ico('box')}</div><div><div class="k">All products</div><b>${STK.items.length}</b></div></div>
+      <div class="kpi ${n('low') ? 'hot' : ''}"><div class="ico">${ico('bell')}</div><div><div class="k">Low stock</div><b>${n('low')}</b></div></div>
       <div class="kpi ${n('out') ? 'danger' : ''}"><div class="ico">${ico('box')}</div><div><div class="k">Out of stock</div><b>${n('out')}</b></div></div>
       <div class="kpi brand"><div class="ico">${ico('cash')}</div><div><div class="k">Stock value (buying price)</div><b>${value ? rs(Math.round(value)) : '—'}</b></div></div>
     </div>`;
   if (stockTab === 'history') {
-    return head + `<div class="panel"><h2>Stock adjustment history</h2><p class="sub" style="margin-top:-6px">Every delivery, shelf count and removal: before, change, after, why and who. (Sales are in each item’s history.)</p>
-      ${STK.moves.length ? auditTable(STK.moves) : `<p class="sub">No stock changes yet. Add your first delivery from the Items tab.</p>`}</div>`;
+    return head + `<div class="panel"><h2>Stock movement history</h2><p class="sub" style="margin-top:-6px">Every purchase, stock correction and removal: previous, change, new quantity, reason and who updated it. (Click any product to see its sales too.)</p>
+      ${STK.moves.length ? auditTable(STK.moves) : `<p class="sub">No stock changes yet. Tap <b>Update Stock</b> on any product to start.</p>`}</div>`;
   }
   if (stockTab === 'purchases') {
     const spent = STK.purchases.reduce((a, m) => a + (m.bill || 0), 0);
-    return head + `<div class="panel"><h2>Purchase history</h2><p class="sub" style="margin-top:-6px">Last ${STK.purchases.length} deliveries${spent ? ` · ${rs(Math.round(spent))} spent` : ''}</p>
-      ${STK.purchases.length ? `<div class="tbl-wrap"><table class="list grid-tbl"><thead><tr><th>Date</th><th>Product</th><th>Bought</th><th class="r">Pieces</th><th class="r">Price / packet</th><th class="r">Total cost</th><th>Supplier</th><th>By</th></tr></thead><tbody>
+    return head + `<div class="panel"><h2>Purchase history</h2><p class="sub" style="margin-top:-6px">Last ${STK.purchases.length} purchases${spent ? ` · ${rs(Math.round(spent))} spent` : ''}</p>
+      ${STK.purchases.length ? `<div class="tbl-wrap"><table class="list grid-tbl"><thead><tr><th>Date</th><th>Product</th><th>Bought</th><th class="r">Total qty</th><th class="r">Price / packet</th><th class="r">Total cost</th><th>Supplier</th><th>By</th></tr></thead><tbody>
         ${STK.purchases.map(m => `<tr><td>${whenStr(m.at)}</td><td><b>${esc(m.name)}</b></td><td>${m.packs ? `${m.packs} × ${m.packSize}${m.loose ? ` + ${m.loose}` : ''}` : '—'}</td><td class="r">${m.qty}</td><td class="r">${m.packPrice != null ? rs(m.packPrice) : '—'}</td><td class="r">${m.bill != null ? rs(m.bill) : '—'}</td><td>${esc(m.supplier || '')}</td><td>${esc(whoName(m))}</td></tr>`).join('')}
       </tbody></table></div>` : '<p class="sub">No purchases yet.</p>'}</div>`;
   }
   return head + `
-    ${n('unset') ? `<div class="alert-banner">${ico('box', 22)}<div class="txt"><b>${n('unset')} item${n('unset') === 1 ? '' : 's'} not counted yet</b><div class="sub">Count what’s on the shelf once (tap <b>Count</b>), or add the next delivery. Until then they always show as available.</div></div></div>` : ''}
+    ${unsetCount ? `<div class="alert-banner">${ico('box', 22)}<div class="txt"><b>${unsetCount} product${unsetCount === 1 ? ' has' : 's have'} stock not set</b><div class="sub">Tap <b>Update Stock</b> to record a purchase or enter the actual quantity available.</div></div></div>` : ''}
     <div class="stk-bar">
-      <div class="cats">${chip('all', 'All tracked')}${chip('low', 'Low', n('low'))}${chip('out', 'Out', n('out'))}${chip('unset', 'Not counted', n('unset'))}${chip('untracked', 'Not tracked')}</div>
-      <label class="search">${ico('search', 18)}<input id="stk-search" type="search" placeholder="Search stock…" value="${esc(stockQ)}" autocomplete="off" aria-label="Search stock"></label>
+      <div class="cats">${chip('all', 'All Products', STK.items.length)}${chip('low', 'Low Stock', n('low'))}${chip('out', 'Out of Stock', n('out'))}${chip('unset', 'Stock Not Set', unsetCount)}</div>
+      <label class="search">${ico('search', 18)}<input id="stk-search" type="search" placeholder="Search products…" value="${esc(stockQ)}" autocomplete="off" aria-label="Search products"></label>
     </div>
     <div class="stk-list" id="stk-list">${stockRows(list)}</div>`;
 }
 function stockRows(list) {
-  if (!list.length) return `<div class="panel sub" style="text-align:center">Nothing here.</div>`;
-  return list.map(i => `
-    <div class="srow st-${i.status} cat-${esc(i.cat)}">
+  if (!list.length) return `<div class="panel sub" style="text-align:center">No matching products.</div>`;
+  return list.map(i => {
+    const isUnset = !i.track || i.stock === null;
+    const stClass = isUnset ? 'unset' : i.status;
+    const unitLabel = esc(i.unit || 'pcs');
+    const metaParts = [
+      `Selling Price: ${rs(i.price)} / ${esc(singular(i.unit || 'pc'))}`,
+      i.track && i.lowAt > 0 ? `Low alert: ${i.lowAt} ${unitLabel}` : '',
+      i.status === 'low' ? `⚠️ Low Stock` : '',
+    ].filter(Boolean);
+    return `
+    <div class="srow st-${stClass} cat-${esc(i.cat)}">
       <span class="ic">${ico(CAT_ICON[i.cat] || 'box', 20)}</span>
-      <button class="nm" data-act="stk-open" data-id="${i.id}"><b>${esc(i.name)}</b><span class="meta">${i.track ? [
-        i.packSize ? `${cap(esc(i.packName || 'pack'))} of ${i.packSize}` : '',
-        i.packPrice != null ? `buys ${rs(i.packPrice)}/${esc(i.packName || 'pack')}` : i.cost ? `buys ${rs(i.cost)}/${esc(singular(i.unit))}` : '',
-        `sells ${rs(i.price)}/${esc(singular(i.unit))}`, `alert below ${i.lowAt}`, `added ${agoDays(i.lastIn)}`].filter(Boolean).join(' · ') : 'Not tracked'}</span></button>
-      ${i.track ? `<div class="qty">${i.stock === null ? '<span class="sub">—</span>' : `<b>${i.stock}</b> <span>${esc(i.unit)}</span>${inPacks(i) ? `<div class="meta">${inPacks(i)}</div>` : ''}`}</div><span class="chip">${STATUS_LABEL[i.status]}</span>` : '<div class="qty"></div><span></span>'}
-      <div class="acts">${i.track
-        ? `<button class="btn small gold" data-act="stk-in" data-id="${i.id}">${ico('plus', 16)} Add</button><button class="btn small ghost" data-act="stk-count" data-id="${i.id}">Count</button>`
-        : `<button class="btn small ghost" data-act="stk-track" data-id="${i.id}" data-on="1">Start tracking</button>`}<button class="btn small ghost ico-btn" data-act="item-edit" data-id="${i.id}" aria-label="Edit or delete ${esc(i.name)}" title="Edit name, price or delete">${ico('edit', 16)}</button></div>
-    </div>`).join('');
+      <button class="nm" data-act="stk-open" data-id="${i.id}"><b>${esc(i.name)}</b><span class="meta">${metaParts.join(' · ')}</span></button>
+      <div class="qty">${isUnset
+        ? `<span class="sub">Stock not set</span>`
+        : `<b>${i.stock}</b> <span>${unitLabel}</span>${inPacks(i) ? `<div class="meta">${inPacks(i)}</div>` : ''}`}</div>
+      <span class="chip">${STATUS_LABEL[stClass]}</span>
+      <div class="acts"><button class="btn small gold" data-act="stk-update" data-id="${i.id}">Update Stock</button><button class="btn small ghost ico-btn" data-act="item-edit" data-id="${i.id}" aria-label="Edit or delete ${esc(i.name)}" title="Edit name, price or delete">${ico('edit', 16)}</button></div>
+    </div>`;
+  }).join('');
 }
 function auditTable(moves) {
-  return `<div class="tbl-wrap"><table class="list grid-tbl audit"><thead><tr><th>Date & time</th><th>Product</th><th>Type</th><th class="r">Before</th><th class="r">Change</th><th class="r">After</th><th>Reason</th><th>By</th></tr></thead><tbody>
+  return `<div class="tbl-wrap"><table class="list grid-tbl audit"><thead><tr><th>Date & time</th><th>Product</th><th>Operation</th><th class="r">Previous</th><th class="r">Added / Removed</th><th class="r">New Qty</th><th>Reason</th><th>Updated By</th></tr></thead><tbody>
     ${moves.map(m => `<tr class="mv-${m.type}"><td>${whenStr(m.at)}</td><td><b>${esc(m.name)}</b></td><td><span class="mt">${MOVE_LABEL[m.type] || m.type}</span></td><td class="r">${m.before ?? '—'}</td><td class="r ${m.qty < 0 ? 'neg' : 'pos'}">${m.qty > 0 ? '+' : ''}${m.qty}</td><td class="r"><b>${m.after}</b></td><td>${esc(m.reason || (m.type === 'in' ? 'Purchase' : m.type === 'sale' ? 'Sold' : ''))}${m.type === 'count' && m.before != null && m.qty ? ` <span class="sub">(${m.qty < 0 ? -m.qty + ' missing' : m.qty + ' extra'})</span>` : ''}</td><td>${esc(whoName(m))}</td></tr>`).join('')}
   </tbody></table></div>`;
 }
 
 /* pop-ups */
 function stkFind(id) { return STK && STK.items.find(i => i.id === id); }
-function openStockIn(id) {
+function openUpdateStock(id, mode = 'in') {
   const it = stkFind(id); if (!it) return;
+  stkMode = mode;
   const pn = esc(it.packName || 'packet');
-  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left" role="dialog" aria-label="Add stock">
-    <h1>Add stock</h1><div class="sub" style="margin-bottom:16px">${esc(it.name)} · now ${it.stock === null ? 'not counted' : fmtQty(it.stock, esc(it.unit))}</div>
-    <div class="grid2">
-      <div class="field"><label for="stk-packs">${cap(pn)}s purchased</label><input id="stk-packs" inputmode="numeric" placeholder="0"></div>
-      <div class="field"><label for="stk-size">${esc(it.unit)} per ${pn}</label><input id="stk-size" inputmode="numeric" value="${it.packSize || ''}" placeholder="e.g. 20"></div>
-      <div class="field"><label for="stk-loose">Loose ${esc(it.unit)} (optional)</label><input id="stk-loose" inputmode="numeric" placeholder="0"></div>
-      <div class="field"><label for="stk-pprice">Price per ${pn} (₹, optional)</label><input id="stk-pprice" inputmode="decimal" value="${it.packPrice ?? ''}" placeholder="e.g. 80"></div>
+  const unitLabel = esc(it.unit || 'pcs');
+  const isUnset = !it.track || it.stock === null;
+  const curLabel = isUnset ? 'Stock not set' : fmtQty(it.stock, unitLabel);
+  const usePacks = it.packSize > 0;
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left wide" role="dialog" aria-label="Update Stock">
+    <h1>Update Stock</h1>
+    <div class="sub" style="margin-bottom:14px"><b>${esc(it.name)}</b> · Current: <b>${curLabel}</b></div>
+    <div class="seg" style="margin-bottom:16px;width:100%">
+      <button type="button" data-act="stk-mode" data-m="in" data-id="${id}" class="${mode === 'in' ? 'on' : ''}" style="flex:1">Option A: Purchased New Stock</button>
+      <button type="button" data-act="stk-mode" data-m="count" data-id="${id}" class="${mode === 'count' ? 'on' : ''}" style="flex:1">Option B: Correct Current Stock</button>
     </div>
-    <div class="change ok" id="stk-total"><span>Adding</span><b>0 ${esc(it.unit)}</b></div>
-    <div class="grid2">
-      <div class="field"><label for="stk-bill">Total paid (₹, optional)</label><input id="stk-bill" inputmode="decimal" placeholder="filled from price × packets"></div>
-      <div class="field"><label for="stk-supplier">Supplier (optional)</label><input id="stk-supplier" placeholder="e.g. Ravi Agencies" maxlength="60"></div>
-    </div>
-    <p class="sub" id="stk-costline" style="margin:-4px 0 14px">${it.cost ? `Last buying price: ${rs(it.cost)} per ${esc(singular(it.unit))}` : 'Add the price to see profit in the daily report.'}</p>
-    <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="stk-save" data-act="stk-in-save" data-id="${id}" disabled>Add to stock</button></div>
+    ${mode === 'in' ? `
+      <p class="sub" style="margin:-4px 0 12px">Use this when you buy new products and bring them into the shop. It <b>adds</b> to your existing stock.</p>
+      <label class="qr-row" style="margin:0 0 12px"><input type="checkbox" class="switch" id="stk-usepacks" ${usePacks ? 'checked' : ''}><span>Bought in ${pn}s with multiple ${unitLabel} inside</span></label>
+      <div id="stk-pack-fields" style="${usePacks ? '' : 'display:none'}">
+        <div class="grid2">
+          <div class="field"><label for="stk-packs">Number of ${pn}s purchased</label><input id="stk-packs" inputmode="numeric" placeholder="0"></div>
+          <div class="field"><label for="stk-size">Pieces per ${pn}</label><input id="stk-size" inputmode="numeric" value="${it.packSize || ''}" placeholder="e.g. 20"></div>
+          <div class="field"><label for="stk-loose">Loose ${unitLabel} (optional)</label><input id="stk-loose" inputmode="numeric" placeholder="0"></div>
+          <div class="field"><label for="stk-pprice">Purchase price per ${pn} (₹)</label><input id="stk-pprice" inputmode="decimal" value="${it.packPrice ?? ''}" placeholder="e.g. 80"></div>
+        </div>
+      </div>
+      <div id="stk-direct-fields" style="${usePacks ? 'display:none' : ''}">
+        <div class="grid2">
+          <div class="field"><label for="stk-qty">Quantity purchased (${unitLabel})</label><input id="stk-qty" inputmode="numeric" placeholder="0"></div>
+          <div class="field"><label for="stk-uprice">Purchase price per ${esc(singular(it.unit || 'pc'))} (₹, optional)</label><input id="stk-uprice" inputmode="decimal" value="${it.packPrice ?? it.cost ?? ''}" placeholder="e.g. 4"></div>
+        </div>
+      </div>
+      <div class="change ok" id="stk-total"><span>New Stock</span><b>${isUnset ? '0' : it.stock} ${unitLabel}</b></div>
+      <div class="grid2">
+        <div class="field"><label for="stk-pdate">Purchase date</label><input id="stk-pdate" type="date" value="${todayDateStr()}"></div>
+        <div class="field"><label for="stk-supplier">Supplier name (optional)</label><input id="stk-supplier" placeholder="e.g. Ravi Agencies" maxlength="60"></div>
+      </div>
+      <div class="field"><label for="stk-bill">Total paid (₹, optional)</label><input id="stk-bill" inputmode="decimal" placeholder="auto-calculated from price"></div>
+      <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="stk-save" data-act="stk-in-save" data-id="${id}" disabled>Add Purchased Stock</button></div>
+    ` : `
+      <p class="sub" style="margin:-4px 0 12px">Use this when you physically check the shop and want to <b>set</b> the actual available stock.</p>
+      <div class="grid2">
+        <div class="field"><label>System Stock</label><div class="ipt ro">${curLabel}</div></div>
+        <div class="field"><label for="stk-actual">Actual available quantity (${unitLabel})</label><input id="stk-actual" inputmode="numeric" placeholder="0"></div>
+      </div>
+      <div class="change" id="stk-diff"><span>Difference</span><b>—</b></div>
+      <div class="grid2">
+        <div class="field"><label for="stk-why">Reason for correction (optional)</label><input id="stk-why" maxlength="120" placeholder="e.g. physical count, damaged"></div>
+        <div class="field"><label for="stk-cdt">Date and time</label><input id="stk-cdt" type="datetime-local" value="${nowDateTimeStr()}"></div>
+      </div>
+      <div id="stk-confirm-box" class="alert-banner" style="display:none;margin-bottom:14px"></div>
+      <div class="row" id="stk-count-actions"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="stk-save" data-act="stk-count-confirm" data-id="${id}" disabled>Update Stock</button></div>
+    `}
   </div></div>`;
-  $('#stk-packs').focus();
+  if (mode === 'in') {
+    $(usePacks ? '#stk-packs' : '#stk-qty')?.focus();
+  } else {
+    $('#stk-actual')?.focus();
+  }
 }
 const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
 const singular = u => u.replace(/s$/, '');
 const numIn = id => parseInt(($('#' + id)?.value || '').replace(/\D/g, ''), 10) || 0;
 function stockInTotal() {
   const it = stkFind($('#stk-save')?.dataset.id); if (!it) return 0;
-  const packs = numIn('stk-packs'), size = numIn('stk-size'), loose = numIn('stk-loose');
-  const total = packs * size + loose;
-  const after = (it.stock || 0) + total;
-  $('#stk-total').innerHTML = `<span>${packs ? `${packs} × ${size}${loose ? ` + ${loose}` : ''}` : 'Adding'}</span><b>${total} ${esc(it.unit)}${total ? ` <small class="sub">→ ${after} in stock</small>` : ''}</b>`;
-  $('#stk-save').disabled = !total || (packs > 0 && !size);
-  const pp = parseFloat($('#stk-pprice')?.value || '');
-  const billBox = $('#stk-bill');
-  if (pp > 0 && size && !billBox.dataset.typed) billBox.value = Math.round((packs * pp + (loose * pp) / size) * 100) / 100 || '';
-  const bill = parseFloat(billBox.value || '');
-  if (total && bill > 0) $('#stk-costline').textContent = `Buying price: ${rs(Math.round(bill / total * 100) / 100)} per ${singular(it.unit)} · sells at ${rs(it.price)}`;
+  const usePacks = $('#stk-usepacks')?.checked;
+  let total = 0, label = 'Adding';
+  if (usePacks) {
+    const packs = numIn('stk-packs'), size = numIn('stk-size'), loose = numIn('stk-loose');
+    total = packs * size + loose;
+    if (packs) label = `${packs} × ${size}${loose ? ` + ${loose}` : ''}`;
+    $('#stk-save').disabled = !total || (packs > 0 && !size);
+    const pp = parseFloat($('#stk-pprice')?.value || '');
+    const billBox = $('#stk-bill');
+    if (pp > 0 && size && !billBox.dataset.typed) billBox.value = Math.round((packs * pp + (loose * pp) / size) * 100) / 100 || '';
+  } else {
+    total = numIn('stk-qty');
+    $('#stk-save').disabled = !total;
+    const up = parseFloat($('#stk-uprice')?.value || '');
+    const billBox = $('#stk-bill');
+    if (up > 0 && total && !billBox.dataset.typed) billBox.value = Math.round(total * up * 100) / 100 || '';
+  }
+  const existing = it.stock || 0;
+  const after = existing + total;
+  const unitLabel = esc(it.unit || 'pcs');
+  $('#stk-total').innerHTML = `<span>${label}: +${total} ${unitLabel}</span><b>${total ? `${existing} + ${total} = ${after} ${unitLabel}` : `${existing} ${unitLabel}`}</b>`;
   return total;
-}
-function openCount(id) {
-  const it = stkFind(id); if (!it) return;
-  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left" role="dialog" aria-label="Count stock">
-    <h1>Count stock</h1><div class="sub" style="margin-bottom:16px">${esc(it.name)} · count what’s on the shelf right now</div>
-    <div class="grid2">
-      <div class="field"><label>App expects</label><div class="ipt ro">${it.stock === null ? 'not counted yet' : fmtQty(it.stock, esc(it.unit))}</div></div>
-      <div class="field"><label for="stk-actual">Actually on shelf</label><input id="stk-actual" inputmode="numeric" placeholder="0"></div>
-    </div>
-    <div class="change" id="stk-diff"><span>Difference</span><b>—</b></div>
-    <div class="field"><label for="stk-why">Reason / note (optional)</label><input id="stk-why" maxlength="120" placeholder="e.g. weekly count, found extra box"></div>
-    <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="stk-save" data-act="stk-count-save" data-id="${id}" disabled>Save count</button></div>
-  </div></div>`;
-  $('#stk-actual').focus();
 }
 function countDiff() {
   const it = stkFind($('#stk-save')?.dataset.id); if (!it) return;
   const raw = ($('#stk-actual').value || '').replace(/\D/g, ''), box = $('#stk-diff');
   $('#stk-save').disabled = raw === '';
-  if (raw === '' || it.stock === null) { box.className = 'change'; box.innerHTML = `<span>Difference</span><b>—</b>`; return; }
+  if ($('#stk-confirm-box')) $('#stk-confirm-box').style.display = 'none';
+  if ($('#stk-count-actions')) $('#stk-count-actions').style.display = '';
+  if (raw === '' || it.stock === null || !it.track) { box.className = 'change'; box.innerHTML = `<span>New Stock</span><b>${raw === '' ? '—' : `${raw} ${esc(it.unit)}`}</b>`; return; }
   const d = parseInt(raw, 10) - it.stock;
   box.className = 'change ' + (d < 0 ? 'short' : 'ok');
-  box.innerHTML = d === 0 ? `<span>Matches</span><b>✓</b>` : d < 0 ? `<span>Missing</span><b>${-d} ${esc(it.unit)}</b>` : `<span>Extra</span><b>+${d} ${esc(it.unit)}</b>`;
+  box.innerHTML = d === 0 ? `<span>Matches</span><b>✓</b>` : d < 0 ? `<span>Difference</span><b>-${-d} ${esc(it.unit)}</b>` : `<span>Difference</span><b>+${d} ${esc(it.unit)}</b>`;
+}
+function confirmCountSave(id) {
+  const it = stkFind(id); if (!it) return;
+  const raw = ($('#stk-actual').value || '').replace(/\D/g, '');
+  if (raw === '') return;
+  const actual = parseInt(raw, 10);
+  const curText = !it.track || it.stock === null ? 'not set' : it.stock;
+  const box = $('#stk-confirm-box');
+  box.innerHTML = `<div class="txt"><b>Current stock is ${curText}. You are updating it to ${actual}. Continue?</b>
+    <div class="row" style="margin-top:10px"><button type="button" class="btn small ghost" data-act="stk-count-cancel">No, edit</button><button type="button" class="btn small gold" data-act="stk-count-save" data-id="${id}">Yes, Continue</button></div></div>`;
+  box.style.display = '';
+  $('#stk-count-actions').style.display = 'none';
 }
 async function openStockItem(id) {
   stkItem = stkFind(id); if (!stkItem) return;
@@ -272,29 +338,30 @@ async function openStockItem(id) {
 }
 function renderStockItem() {
   const it = stkItem;
+  const isUnset = !it.track || it.stock === null;
+  const stClass = isUnset ? 'unset' : it.status;
   $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left wide" id="stk-sheet" role="dialog" aria-label="${esc(it.name)} stock">
-    <div class="stk-top st-${it.status}">
-      <div><h1>${esc(it.name)}</h1><span class="chip">${STATUS_LABEL[it.status]}</span></div>
-      <div class="big">${it.stock === null ? '—' : it.stock}<small> ${esc(it.unit)}</small></div>
+    <div class="stk-top st-${stClass}">
+      <div><h1>${esc(it.name)}</h1><span class="chip">${STATUS_LABEL[stClass]}</span></div>
+      <div class="big">${isUnset ? '<small>Stock not set</small>' : `${it.stock}<small> ${esc(it.unit)}</small>`}</div>
     </div>
     <div class="row" style="margin:14px 0 18px">
-      <button class="btn gold" data-act="stk-in" data-id="${it.id}">${ico('plus', 16)} Add stock</button>
-      <button class="btn" data-act="stk-count" data-id="${it.id}">Count</button>
-      <button class="btn ghost" data-act="stk-remove" data-id="${it.id}">Remove</button>
+      <button class="btn gold" data-act="stk-update" data-id="${it.id}">Update Stock</button>
+      <button class="btn ghost" data-act="stk-remove" data-id="${it.id}">Remove damaged / expired</button>
     </div>
     <h2>Settings</h2>
     <div class="grid2">
-      <div class="field"><label for="ss-low">Alert me when below</label><input id="ss-low" data-dirty="stk" data-stkset="lowAt" inputmode="numeric" value="${it.lowAt}"></div>
-      <div class="field"><label for="ss-unit">Unit</label><input id="ss-unit" data-dirty="stk" data-stkset="unit" value="${esc(it.unit)}" maxlength="20"></div>
-      <div class="field"><label for="ss-pack">Pack name</label><input id="ss-pack" data-dirty="stk" data-stkset="packName" value="${esc(it.packName)}" placeholder="crate, box…" maxlength="20"></div>
-      <div class="field"><label for="ss-size">${esc(it.unit)} per pack</label><input id="ss-size" data-dirty="stk" data-stkset="packSize" inputmode="numeric" value="${it.packSize || ''}" placeholder="0 = no packs"></div>
-      <div class="field"><label for="ss-pprice">Buying price per pack (₹)</label><input id="ss-pprice" data-dirty="stk" data-stkset="packPrice" inputmode="decimal" value="${it.packPrice ?? ''}" placeholder="per packet"></div>
+      <div class="field"><label for="ss-low">Low stock alert threshold</label><input id="ss-low" data-dirty="stk" data-stkset="lowAt" inputmode="numeric" value="${it.lowAt}"></div>
+      <div class="field"><label for="ss-unit">Sold by unit</label><input id="ss-unit" data-dirty="stk" data-stkset="unit" value="${esc(it.unit)}" placeholder="packets, pcs, bottles, cups…" maxlength="20"></div>
+      <div class="field"><label for="ss-pack">Purchase pack name (optional)</label><input id="ss-pack" data-dirty="stk" data-stkset="packName" value="${esc(it.packName)}" placeholder="packet, crate, box…" maxlength="20"></div>
+      <div class="field"><label for="ss-size">${esc(it.unit)} per pack (0 = sold as single unit)</label><input id="ss-size" data-dirty="stk" data-stkset="packSize" inputmode="numeric" value="${it.packSize || ''}" placeholder="0"></div>
+      <div class="field"><label for="ss-pprice">Buying price per pack (₹)</label><input id="ss-pprice" data-dirty="stk" data-stkset="packPrice" inputmode="decimal" value="${it.packPrice ?? ''}" placeholder="optional"></div>
       <div class="field"><label for="ss-cost">Buying price per ${esc(singular(it.unit))} (₹)</label><input id="ss-cost" data-dirty="stk" data-stkset="cost" inputmode="decimal" value="${it.cost ?? ''}" placeholder="for profit"></div>
-      <div class="field"><label>Tracking</label><button class="btn ghost" data-act="stk-track" data-id="${it.id}" data-on="0">Stop tracking</button></div>
+      <div class="field"><label>Stock tracking</label><button class="btn ghost" data-act="stk-track" data-id="${it.id}" data-on="${it.track ? '0' : '1'}">${it.track ? 'Turn off tracking' : 'Turn on tracking'}</button></div>
     </div>
     <div class="save-bar"><button class="btn ghost" data-act="item-edit" data-id="${it.id}">Edit name / price</button><span class="sub" id="save-stk-note">All changes saved</span><button class="btn gold" id="save-stk" data-act="save-stk" disabled>Save</button></div>
-    <h2 style="margin-top:8px">Recent changes</h2>
-    ${stkMoves === null ? '<p class="sub">Loading…</p>' : stkMoves.length ? auditTable(stkMoves) : '<p class="sub">No changes yet.</p>'}
+    <h2 style="margin-top:8px">Stock history</h2>
+    ${stkMoves === null ? '<p class="sub">Loading…</p>' : stkMoves.length ? auditTable(stkMoves) : '<p class="sub">No stock history yet.</p>'}
     <button class="btn ghost block" data-act="close-modal" style="margin-top:16px">Close</button>
   </div></div>`;
 }
@@ -1365,13 +1432,23 @@ document.addEventListener('click', async e => {
     case 'stk-filter': stockFilter = el.dataset.f; return render();
     case 'stk-tab': stockTab = el.dataset.tab; return render();
     case 'stk-open': return openStockItem(el.dataset.id);
-    case 'stk-in': return openStockIn(el.dataset.id);
-    case 'stk-count': return openCount(el.dataset.id);
+    case 'stk-update': return openUpdateStock(el.dataset.id);
+    case 'stk-mode': return openUpdateStock(el.dataset.id, el.dataset.m);
     case 'stk-remove': return openRemove(el.dataset.id);
     case 'stk-reason': document.querySelectorAll('#stk-reason button').forEach(b => b.classList.toggle('on', b === el)); return;
     case 'stk-track': { const on = el.dataset.on === '1'; const r = await op(() => api(`/api/stock/${el.dataset.id}/settings`, { method: 'PUT', body: { track: on } })); if (r) { closeModal(); toast(on ? 'Now tracking this item' : 'Stopped tracking'); await loadStock(); render(); } return; }
-    case 'stk-in-save': { const qty = stockInTotal(); if (!qty) return; const bill = $('#stk-bill').value.trim(), pp = $('#stk-pprice').value.trim(); return stockSave(`/api/stock/${el.dataset.id}/in`, { packs: numIn('stk-packs'), packSize: numIn('stk-size'), loose: numIn('stk-loose'), packPrice: pp === '' ? null : pp, billAmount: bill === '' ? null : bill, supplier: $('#stk-supplier').value }, r => `Added ${qty} · now ${r.stock} in stock`); }
-    case 'stk-count-save': { const actual = ($('#stk-actual').value || '').replace(/\D/g, ''); if (actual === '') return; return stockSave(`/api/stock/${el.dataset.id}/count`, { actual: +actual, reason: $('#stk-why').value }, r => r.diff === null ? 'Count saved' : r.diff === 0 ? 'Count matches ✓' : r.diff < 0 ? `Count saved · ${-r.diff} missing` : `Count saved · ${r.diff} extra`); }
+    case 'stk-in-save': {
+      const qty = stockInTotal(); if (!qty) return;
+      const usePacks = $('#stk-usepacks')?.checked;
+      const bill = $('#stk-bill').value.trim(), purchaseDate = $('#stk-pdate')?.value || '';
+      const body = usePacks
+        ? { packs: numIn('stk-packs'), packSize: numIn('stk-size'), loose: numIn('stk-loose'), packPrice: ($('#stk-pprice').value.trim() || null), billAmount: bill === '' ? null : bill, purchaseDate, supplier: $('#stk-supplier').value }
+        : { qty, packSize: 0, packPrice: ($('#stk-uprice').value.trim() || null), billAmount: bill === '' ? null : bill, purchaseDate, supplier: $('#stk-supplier').value };
+      return stockSave(`/api/stock/${el.dataset.id}/in`, body, r => `Added ${qty} · now ${r.stock} in stock`);
+    }
+    case 'stk-count-confirm': return confirmCountSave(el.dataset.id);
+    case 'stk-count-cancel': { if ($('#stk-confirm-box')) $('#stk-confirm-box').style.display = 'none'; if ($('#stk-count-actions')) $('#stk-count-actions').style.display = ''; return; }
+    case 'stk-count-save': { const actual = ($('#stk-actual').value || '').replace(/\D/g, ''); if (actual === '') return; const cdt = $('#stk-cdt')?.value || ''; return stockSave(`/api/stock/${el.dataset.id}/count`, { actual: +actual, reason: $('#stk-why').value, at: cdt || undefined }, r => `Stock updated to ${r.stock}`); }
     case 'stk-remove-save': { const qty = numIn('stk-rm'); if (!qty) return toast('Enter how many'); const reason = $('#stk-reason .on')?.dataset.r || 'other'; return stockSave(`/api/stock/${el.dataset.id}/remove`, { qty, reason, note: $('#stk-rmnote').value }, r => `Removed ${qty} · now ${r.stock} in stock`); }
     case 'open-day': return openOpenDay();
     case 'reopen-day': return openReopen();
@@ -1410,19 +1487,20 @@ document.addEventListener('click', async e => {
 document.addEventListener('input', e => {
   if (e.target.id === 'search') { posQ = e.target.value; const box = $('#items'); if (box) box.innerHTML = itemsHTML(+parts()[1]); document.querySelectorAll('.cats button').forEach(b => b.classList.toggle('on', !posQ && b.dataset.cat === posCat)); }
   else if (e.target.id === 'cash') updateChange();
-  else if (['ni-packs', 'ni-size', 'ni-pprice', 'ni-price', 'ni-unit'].includes(e.target.id)) newItemSum();
+  else if (['ni-packs', 'ni-size', 'ni-pprice', 'ni-price', 'ni-unit', 'ni-qty', 'ni-uprice'].includes(e.target.id)) newItemSum();
   else if (e.target.id === 'm-note') orderNote = e.target.value;
   else if (e.target.id === 'sp-cash' || e.target.id === 'sp-upi') splitCheck(e.target.id);
   else if (e.target.id === 'cr-cash' || e.target.id === 'cr-upi') creditCheck();
   else if (e.target.id === 'cr-mobile' || e.target.id === 'cr-name') { creditCheck(); custLookup(); }
   else if (e.target.id === 'stk-search') { stockQ = e.target.value; render(); }
-  else if (['stk-packs', 'stk-loose', 'stk-size', 'stk-pprice'].includes(e.target.id)) stockInTotal();
+  else if (e.target.id === 'stk-usepacks') { const on = e.target.checked; if ($('#stk-pack-fields')) $('#stk-pack-fields').style.display = on ? '' : 'none'; if ($('#stk-direct-fields')) $('#stk-direct-fields').style.display = on ? 'none' : ''; stockInTotal(); }
+  else if (['stk-packs', 'stk-loose', 'stk-size', 'stk-pprice', 'stk-qty', 'stk-uprice'].includes(e.target.id)) stockInTotal();
   else if (e.target.id === 'stk-bill') { e.target.dataset.typed = e.target.value ? '1' : ''; stockInTotal(); }
   else if (e.target.id === 'stk-actual') countDiff();
   else if (e.target.id === 'cl-cash' || e.target.id === 'cl-float') closeDiff();
   else if (e.target.id === 'op-cash') $('#op-go').disabled = !e.target.value.replace(/\D/g, '');
 });
-document.addEventListener('keydown', e => { if (e.key === 'Enter' && ['stk-actual', 'stk-loose', 'stk-packs', 'stk-supplier', 'stk-bill', 'stk-rm'].includes(e.target.id)) { const b = $('#stk-save') || $('[data-act=stk-remove-save]'); if (b && !b.disabled) b.click(); }
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && ['stk-actual', 'stk-loose', 'stk-packs', 'stk-qty', 'stk-supplier', 'stk-bill', 'stk-rm'].includes(e.target.id)) { const b = $('#stk-save') || $('[data-act=stk-remove-save]'); if (b && !b.disabled) b.click(); }
   if (e.key === 'Enter' && e.target.id?.startsWith('ie-') && $('#save-item') && !$('#save-item').disabled) $('#save-item').click();
   if (e.key === 'Enter' && e.target.id === 'op-cash' && !$('#op-go').disabled) $('#op-go').click();
   if (e.key === 'Enter' && e.target.id === 'cl-cash' && !$('#cl-go').disabled) $('#cl-go').click();
@@ -1459,38 +1537,68 @@ async function saveStk() {
   savedState('stk'); toast('Stock settings saved');
 }
 
-/* ---------------- new product, with packet-based stock (owner) ---------------- */
+/* ---------------- new product, with optional packet-based stock (owner) ---------------- */
 function openNewItem() {
   $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left wide" role="dialog" aria-label="Add product">
     <h1>Add product</h1>
     <div class="grid2">
       <div class="field"><label for="ni-name">Product name</label><input id="ni-name" maxlength="60" placeholder="e.g. Good Day biscuit"></div>
       <div class="field"><label for="ni-cat">Category</label><select id="ni-cat">${S.cats.map(c => `<option value="${c.id}">${c.name}</option>`).join('')}</select></div>
-      <div class="field"><label for="ni-price">Selling price per piece (₹)</label><input id="ni-price" inputmode="numeric" placeholder="5"></div>
-      <div class="field"><label>Stock</label><label class="qr-row" style="margin:6px 0 0"><input type="checkbox" class="switch" id="ni-track" checked><span>Track stock (bought in packets)</span></label></div>
+      <div class="field"><label for="ni-price">Selling price (₹)</label><input id="ni-price" inputmode="numeric" placeholder="5"></div>
+      <div class="field"><label>Stock</label><label class="qr-row" style="margin:6px 0 0"><input type="checkbox" class="switch" id="ni-track" checked><span>Track stock</span></label></div>
     </div>
     <div id="ni-stock">
-      <h2>Purchase</h2>
       <div class="grid2">
-        <div class="field"><label for="ni-packname">Purchase unit</label><input id="ni-packname" maxlength="20" value="packet" placeholder="packet, box, crate…"></div>
-        <div class="field"><label for="ni-unit">Sold as</label><input id="ni-unit" maxlength="20" value="pcs" placeholder="pcs, bottles…"></div>
-        <div class="field"><label for="ni-packs">Packets purchased</label><input id="ni-packs" inputmode="numeric" placeholder="2"></div>
-        <div class="field"><label for="ni-size">Pieces per packet</label><input id="ni-size" inputmode="numeric" placeholder="20"></div>
-        <div class="field"><label for="ni-pprice">Purchase price per packet (₹)</label><input id="ni-pprice" inputmode="decimal" placeholder="80"></div>
-        <div class="field"><label for="ni-low">Alert me when stock is below</label><input id="ni-low" inputmode="numeric" placeholder="10"></div>
+        <div class="field"><label for="ni-unit-sel">Sold by</label><select id="ni-unit-sel"><option value="pcs">Individual piece (pcs)</option><option value="packets">Packet (packets)</option><option value="bottles">Bottle (bottles)</option><option value="cups">Cup (cups)</option><option value="custom">Other unit…</option></select></div>
+        <div class="field" id="ni-unit-wrap" style="display:none"><label for="ni-unit">Custom unit</label><input id="ni-unit" maxlength="20" placeholder="e.g. plates, sticks"></div>
+        <div class="field"><label for="ni-low">Low stock alert threshold</label><input id="ni-low" inputmode="numeric" placeholder="5"></div>
       </div>
-      <div class="change ok" id="ni-sum"><span>Total pieces</span><b>0</b></div>
+      <label class="qr-row" style="margin:4px 0 12px"><input type="checkbox" class="switch" id="ni-usepacks"><span>Bought in packets/boxes with multiple pieces inside</span></label>
+      <div id="ni-pack-fields" style="display:none">
+        <div class="grid2">
+          <div class="field"><label for="ni-packname">Purchase unit</label><input id="ni-packname" maxlength="20" value="packet" placeholder="packet, box, crate…"></div>
+          <div class="field"><label for="ni-packs">Packets purchased</label><input id="ni-packs" inputmode="numeric" placeholder="2"></div>
+          <div class="field"><label for="ni-size">Pieces per packet</label><input id="ni-size" inputmode="numeric" placeholder="20"></div>
+          <div class="field"><label for="ni-pprice">Purchase price per packet (₹)</label><input id="ni-pprice" inputmode="decimal" placeholder="80"></div>
+        </div>
+      </div>
+      <div id="ni-direct-fields">
+        <div class="grid2">
+          <div class="field"><label for="ni-qty">Opening stock quantity (optional)</label><input id="ni-qty" inputmode="numeric" placeholder="0"></div>
+          <div class="field"><label for="ni-uprice">Purchase price per unit (₹, optional)</label><input id="ni-uprice" inputmode="decimal" placeholder="e.g. 4"></div>
+        </div>
+      </div>
+      <div class="change ok" id="ni-sum"><span>Opening stock</span><b>0 pcs</b></div>
     </div>
     <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="ni-go" data-act="ni-save">Add product</button></div>
   </div></div>`;
   $('#ni-track').addEventListener('change', e => { $('#ni-stock').style.display = e.target.checked ? '' : 'none'; });
+  $('#ni-unit-sel').addEventListener('change', e => { $('#ni-unit-wrap').style.display = e.target.value === 'custom' ? '' : 'none'; newItemSum(); });
+  $('#ni-usepacks').addEventListener('change', e => {
+    const on = e.target.checked;
+    $('#ni-pack-fields').style.display = on ? '' : 'none';
+    $('#ni-direct-fields').style.display = on ? 'none' : '';
+    newItemSum();
+  });
   $('#ni-name').focus();
 }
+function niUnit() {
+  const sel = $('#ni-unit-sel')?.value || 'pcs';
+  return sel === 'custom' ? ($('#ni-unit')?.value.trim() || 'pcs') : sel;
+}
 function newItemSum() {
-  const packs = numVal('ni-packs'), size = numVal('ni-size'), pp = parseFloat($('#ni-pprice').value || ''), price = numVal('ni-price');
-  const total = packs * size, unit = $('#ni-unit').value.trim() || 'pcs';
-  const per = pp > 0 && size ? Math.round(pp / size * 100) / 100 : null;
-  $('#ni-sum').innerHTML = `<span>${packs} × ${size} = total stock</span><b>${total} ${esc(unit)}${per ? ` <small class="sub">· costs ${rs(per)}/pc${price ? `, sells ${rs(price)} → profit ${rs(Math.round((price - per) * 100) / 100)}/pc` : ''}</small>` : ''}</b>`;
+  const unit = niUnit(), price = numVal('ni-price'), usePacks = $('#ni-usepacks')?.checked;
+  let total = 0, per = null;
+  if (usePacks) {
+    const packs = numVal('ni-packs'), size = numVal('ni-size'), pp = parseFloat($('#ni-pprice')?.value || '');
+    total = packs * size;
+    per = pp > 0 && size ? Math.round(pp / size * 100) / 100 : null;
+  } else {
+    total = numVal('ni-qty');
+    const up = parseFloat($('#ni-uprice')?.value || '');
+    per = up > 0 ? up : null;
+  }
+  $('#ni-sum').innerHTML = `<span>Opening stock</span><b>${total} ${esc(unit)}${per ? ` <small class="sub">· costs ${rs(per)}/${esc(singular(unit))}${price ? `, sells ${rs(price)} → profit ${rs(Math.round((price - per) * 100) / 100)}` : ''}</small>` : ''}</b>`;
 }
 async function saveNewItem() {
   const name = $('#ni-name').value.trim(), price = numVal('ni-price'), cat = $('#ni-cat').value;
@@ -1498,14 +1606,21 @@ async function saveNewItem() {
   if (!(price > 0)) { $('#ni-price').focus(); return toast('Enter the selling price'); }
   const body = { name, cat, price };
   if ($('#ni-track').checked) {
-    const packs = numVal('ni-packs'), size = numVal('ni-size');
-    if (packs && !size) { $('#ni-size').focus(); return toast('Enter pieces per packet'); }
-    body.stock = { track: true, packName: $('#ni-packname').value.trim(), unit: $('#ni-unit').value.trim() || 'pcs', packs, packSize: size, packPrice: $('#ni-pprice').value.trim(), lowAt: $('#ni-low').value.trim() === '' ? 5 : numVal('ni-low') };
+    const unit = niUnit(), usePacks = $('#ni-usepacks')?.checked;
+    const lowAt = $('#ni-low').value.trim() === '' ? 5 : numVal('ni-low');
+    if (usePacks) {
+      const packs = numVal('ni-packs'), size = numVal('ni-size');
+      if (packs && !size) { $('#ni-size').focus(); return toast('Enter pieces per packet'); }
+      body.stock = { track: true, packName: $('#ni-packname').value.trim(), unit, packs, packSize: size, packPrice: $('#ni-pprice').value.trim(), lowAt };
+    } else {
+      const qty = numVal('ni-qty');
+      body.stock = { track: true, packName: '', unit, qty, packSize: 0, packPrice: $('#ni-uprice').value.trim(), lowAt };
+    }
   }
   $('#ni-go').disabled = true;
   const r = await op(() => api('/api/items', { method: 'POST', body }));
   if (!r) { $('#ni-go').disabled = false; return; }
-  closeModal(); toast(`${name} added${body.stock?.packs ? ` · ${body.stock.packs * body.stock.packSize} in stock` : ''}`);
+  closeModal(); toast(`${name} added`);
   if (parts()[0] === 'stock') { await loadStock(); render(); }
 }
 
