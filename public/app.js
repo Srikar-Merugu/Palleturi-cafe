@@ -141,15 +141,10 @@ function viewStock() {
   if (!STK) return `<div class="page-head"><h1>Stock</h1></div><p class="sub">Loading…</p>`;
   const tracked = STK.items.filter(i => i.track);
   const n = s => tracked.filter(i => i.status === s).length;
-  const unsetCount = STK.items.filter(i => !i.track || i.status === 'unset').length;
+  const unsetCount = n('unset');
   const value = tracked.reduce((a, i) => a + (i.cost && i.stock > 0 ? i.cost * i.stock : 0), 0);
   const q = stockQ.trim().toLowerCase();
-  const list = STK.items.filter(i => {
-    const matchF = stockFilter === 'all' ? true
-      : stockFilter === 'unset' ? (!i.track || i.status === 'unset')
-      : (i.track && i.status === stockFilter);
-    return matchF && (!q || i.name.toLowerCase().includes(q));
-  });
+  const list = tracked.filter(i => (stockFilter === 'all' || i.status === stockFilter) && (!q || i.name.toLowerCase().includes(q)));
   const chip = (id, label, count) => `<button data-act="stk-filter" data-f="${id}" class="${stockFilter === id ? 'on' : ''}">${label}${count ? `<span class="cnt">${count}</span>` : ''}</button>`;
   const head = `
     <div class="page-head">
@@ -164,7 +159,7 @@ function viewStock() {
       </div>
     </div>
     <div class="kpis">
-      <div class="kpi"><div class="ico">${ico('box')}</div><div><div class="k">All products</div><b>${STK.items.length}</b></div></div>
+      <div class="kpi"><div class="ico">${ico('box')}</div><div><div class="k">All products</div><b>${tracked.length}</b></div></div>
       <div class="kpi ${n('low') ? 'hot' : ''}"><div class="ico">${ico('bell')}</div><div><div class="k">Low stock</div><b>${n('low')}</b></div></div>
       <div class="kpi ${n('out') ? 'danger' : ''}"><div class="ico">${ico('box')}</div><div><div class="k">Out of stock</div><b>${n('out')}</b></div></div>
       <div class="kpi brand"><div class="ico">${ico('cash')}</div><div><div class="k">Stock value (buying price)</div><b>${value ? rs(Math.round(value)) : '—'}</b></div></div>
@@ -183,7 +178,7 @@ function viewStock() {
   return head + `
     ${unsetCount ? `<div class="alert-banner">${ico('box', 22)}<div class="txt"><b>${unsetCount} product${unsetCount === 1 ? ' has' : 's have'} stock not set</b><div class="sub">Tap <b>Update Stock</b> to record a purchase or enter the actual quantity available.</div></div></div>` : ''}
     <div class="stk-bar">
-      <div class="cats">${chip('all', 'All Products', STK.items.length)}${chip('low', 'Low Stock', n('low'))}${chip('out', 'Out of Stock', n('out'))}${chip('unset', 'Stock Not Set', unsetCount)}</div>
+      <div class="cats">${chip('all', 'All Products', tracked.length)}${chip('low', 'Low Stock', n('low'))}${chip('out', 'Out of Stock', n('out'))}${chip('unset', 'Stock Not Set', unsetCount)}</div>
       <label class="search">${ico('search', 18)}<input id="stk-search" type="search" placeholder="Search products…" value="${esc(stockQ)}" autocomplete="off" aria-label="Search products"></label>
     </div>
     <div class="stk-list" id="stk-list">${stockRows(list)}</div>`;
