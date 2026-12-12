@@ -753,7 +753,8 @@ let posCat = 'tea', posQ = '';
 function itemsHTML(t) {
   const lines = (S.tables[t] || { lines: {} }).lines;
   const q = posQ.trim().toLowerCase();
-  const list = q ? S.items.filter(i => i.name.toLowerCase().includes(q) || (i.te || '').includes(posQ.trim())) : S.items.filter(i => i.cat === posCat);
+  const rawList = q ? S.items.filter(i => i.name.toLowerCase().includes(q) || (i.te || '').includes(posQ.trim())) : S.items.filter(i => i.cat === posCat);
+  const list = [...rawList].sort((a, b) => (b.name.trim().toLowerCase() === 'tea') - (a.name.trim().toLowerCase() === 'tea'));
   if (!list.length) return `<div class="none">No items match “${esc(posQ)}”</div>`;
   const reserved = id => Object.values(S.tables).reduce((a, tb) => a + ((tb.lines || {})[id] || 0), 0);
   return list.map(i => {
