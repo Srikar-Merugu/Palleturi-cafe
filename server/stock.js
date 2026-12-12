@@ -38,7 +38,7 @@ function registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notify
     const now = new Date();
     await col('stock_moves').insertOne({ ...m, at: now.getTime(), day: dayKey(now) });
   }
-  const findItem = (id) => (typeof id === 'string' && /^[\w-]{1,40}$/.test(id) ? col('items').findOne({ _id: id }) : null);
+  const findItem = (id) => (typeof id === 'string' && /^[\w-]{1,40}$/.test(id) ? col('items').findOne({ _id: id, deleted: { $ne: true } }) : null);
   const int = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : NaN);
 
   // Called after a bill is paid: reduce stock and alert the owner when an item gets low / runs out.
@@ -63,14 +63,14 @@ function registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notify
   }
 
   async function lowStockList() {
-    const items = await col('items').find({ track: true, stock: { $type: 'number' } }).sort({ sort: 1 }).toArray();
+    const items = await col('items').find({ track: true, stock: { $type: 'number' }, deleted: { $ne: true } }).sort({ sort: 1 }).toArray();
     return items.filter((i) => i.stock <= i.lowAt).map((i) => ({ name: i.name, stock: i.stock, unit: i.unit }));
   }
 
   /* ---------- routes (owner only) ---------- */
   app.get('/api/stock', auth, ownerOnly, wrap(async (req, res) => {
     const [items, lastIn, moves] = await Promise.all([
-      col('items').find().sort({ sort: 1 }).toArray(),
+      col('items').find({ deleted: { $ne: true } }).sort({ sort: 1 }).toArray(),
       col('stock_moves').aggregate([{ $match: { type: 'in' } }, { $group: { _id: '$item', at: { $max: '$at' } } }]).toArray(),
       col('stock_moves').find().sort({ at: -1 }).limit(80).toArray(),
     ]);

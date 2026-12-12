@@ -49,7 +49,8 @@ async function setup() {
   console.log(`MongoDB connected (${DB_NAME})`);
 }
 const getSettings = () => col('settings').findOne({ _id: 'cafe' });
-const getItems = () => col('items').find().sort({ sort: 1 }).toArray();
+// Deleted items are only hidden (deleted: true), so old bills and reports keep their names.
+const getItems = () => col('items').find({ deleted: { $ne: true } }).sort({ sort: 1 }).toArray();
 const itemOut = (i) => ({ id: i._id, name: i.name, te: i.te, cat: i.cat, price: i.price, qr: i.qr, track: !!i.track, stock: i.stock ?? null, lowAt: i.lowAt ?? 0, unit: i.unit || '' });
 const placeName = (t) => (t === 0 ? 'Parcel' : 'Table ' + t);
 const rs = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
@@ -210,7 +211,7 @@ app.get('/api/state', auth, wrap(async (req, res) => {
 app.post('/api/tables/:t/lines', auth, requireOpen(), wrap(async (req, res) => {
   const t = Number(req.params.t), id = req.body?.id, d = Number(req.body?.d);
   if (!validTable(t) || !validId(id) || ![1, -1].includes(d)) return bad(res, 'Bad request');
-  if (!(await col('items').findOne({ _id: id }))) return bad(res, 'Unknown item');
+  if (d > 0 && !(await col('items').findOne({ _id: id, deleted: { $ne: true } }))) return bad(res, 'Unknown item');
   const key = 'lines.' + id;
   if (d > 0) {
     await col('tables').updateOne({ _id: t }, { $inc: { [key]: 1 }, $setOnInsert: { opened: Date.now() } }, { upsert: true });
@@ -468,10 +469,28 @@ app.put('/api/settings', auth, ownerOnly, wrap(async (req, res) => {
 }));
 
 app.put('/api/items/:id', auth, ownerOnly, wrap(async (req, res) => {
-  const set = {};
-  if (req.body?.price !== undefined) { const p = Math.floor(Number(req.body.price)); if (!(p >= 0 && p <= 100000)) return bad(res, 'Bad price'); set.price = p; }
-  if (req.body?.qr !== undefined) set.qr = Boolean(req.body.qr);
-  const r = await col('items').updateOne({ _id: req.params.id }, { $set: set });
+  const b = req.body || {}, set = {};
+  if (b.name !== undefined) { const v = String(b.name).trim().slice(0, 60); if (!v) return bad(res, 'Enter the item name'); set.name = v; }
+  if (b.te !== undefined) set.te = String(b.te).trim().slice(0, 60);
+  if (b.price !== undefined) { const p = Math.floor(Number(b.price)); if (!(p > 0 && p <= 100000)) return bad(res, 'Enter a price above ₹0'); set.price = p; }
+  if (b.cat !== undefined) { if (!CATS.find((c) => c.id === b.cat)) return bad(res, 'Pick a category'); set.cat = b.cat; if (b.cat === 'cig') set.qr = false; }
+  if (b.qr !== undefined && set.qr === undefined) set.qr = Boolean(b.qr);
+  if (!Object.keys(set).length) return bad(res, 'Nothing to save');
+  const r = await col('items').updateOne({ _id: req.params.id, deleted: { $ne: true } }, { $set: set });
+  if (!r.matchedCount) return bad(res, 'Unknown item', 404);
+  await broadcast();
+  res.json({ ok: true });
+}));
+
+// Delete = hide from the menu, billing, stock and QR. Past sales and reports keep it.
+app.delete('/api/items/:id', auth, ownerOnly, wrap(async (req, res) => {
+  const id = req.params.id;
+  if (!validId(id)) return bad(res, 'Unknown item', 404);
+  const onBill = await col('tables').findOne({ ['lines.' + id]: { $gt: 0 } });
+  if (onBill) return bad(res, `It is on the ${placeName(onBill._id)} bill. Settle or clear that bill first.`, 409);
+  await col('orders').updateMany({}, { $unset: { ['lines.' + id]: '' } });
+  await col('orders').deleteMany({ lines: {} });
+  const r = await col('items').updateOne({ _id: id, deleted: { $ne: true } }, { $set: { deleted: true, deletedAt: new Date(), qr: false } });
   if (!r.matchedCount) return bad(res, 'Unknown item', 404);
   await broadcast();
   res.json({ ok: true });

@@ -35,6 +35,7 @@ const ICONS = {
   bell: '<path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 8 2.5 8h-17S6 15 6 9"/><path d="M10 20.5a2.2 2.2 0 0 0 4 0"/>',
   receipt: '<path d="M6 3h12v18l-2-1.4-2 1.4-2-1.4-2 1.4-2-1.4L6 21V3z"/><path d="M9 8h6M9 12h6M9 16h3"/>',
   trash: '<path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13"/><path d="M10 11v6M14 11v6"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>',
   cash: '<rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="2.6"/><path d="M6 10v4M18 10v4"/>',
   back: '<path d="m14.5 18-6-6 6-6"/>',
@@ -166,7 +167,7 @@ function stockRows(list) {
       ${i.track ? `<div class="qty">${i.stock === null ? '<span class="sub">—</span>' : `<b>${i.stock}</b> <span>${esc(i.unit)}</span>`}</div><span class="chip">${STATUS_LABEL[i.status]}</span>` : '<div class="qty"></div><span></span>'}
       <div class="acts">${i.track
         ? `<button class="btn small gold" data-act="stk-in" data-id="${i.id}">${ico('plus', 16)} Add</button><button class="btn small ghost" data-act="stk-count" data-id="${i.id}">Count</button>`
-        : `<button class="btn small ghost" data-act="stk-track" data-id="${i.id}" data-on="1">Start tracking</button>`}</div>
+        : `<button class="btn small ghost" data-act="stk-track" data-id="${i.id}" data-on="1">Start tracking</button>`}<button class="btn small ghost ico-btn" data-act="item-edit" data-id="${i.id}" aria-label="Edit or delete ${esc(i.name)}" title="Edit name, price or delete">${ico('edit', 16)}</button></div>
     </div>`).join('');
 }
 function moveRow(m) {
@@ -258,13 +259,14 @@ function renderStockItem() {
     </div>
     <h2>Settings</h2>
     <div class="grid2">
-      <div class="field"><label for="ss-low">Alert me when below</label><input id="ss-low" data-stkset="lowAt" inputmode="numeric" value="${it.lowAt}"></div>
-      <div class="field"><label for="ss-unit">Unit</label><input id="ss-unit" data-stkset="unit" value="${esc(it.unit)}" maxlength="20"></div>
-      <div class="field"><label for="ss-pack">Pack name</label><input id="ss-pack" data-stkset="packName" value="${esc(it.packName)}" placeholder="crate, box…" maxlength="20"></div>
-      <div class="field"><label for="ss-size">${esc(it.unit)} per pack</label><input id="ss-size" data-stkset="packSize" inputmode="numeric" value="${it.packSize || ''}" placeholder="0 = no packs"></div>
-      <div class="field"><label for="ss-cost">Buying price per ${esc(singular(it.unit))} (₹)</label><input id="ss-cost" data-stkset="cost" inputmode="decimal" value="${it.cost ?? ''}" placeholder="for profit"></div>
+      <div class="field"><label for="ss-low">Alert me when below</label><input id="ss-low" data-dirty="stk" data-stkset="lowAt" inputmode="numeric" value="${it.lowAt}"></div>
+      <div class="field"><label for="ss-unit">Unit</label><input id="ss-unit" data-dirty="stk" data-stkset="unit" value="${esc(it.unit)}" maxlength="20"></div>
+      <div class="field"><label for="ss-pack">Pack name</label><input id="ss-pack" data-dirty="stk" data-stkset="packName" value="${esc(it.packName)}" placeholder="crate, box…" maxlength="20"></div>
+      <div class="field"><label for="ss-size">${esc(it.unit)} per pack</label><input id="ss-size" data-dirty="stk" data-stkset="packSize" inputmode="numeric" value="${it.packSize || ''}" placeholder="0 = no packs"></div>
+      <div class="field"><label for="ss-cost">Buying price per ${esc(singular(it.unit))} (₹)</label><input id="ss-cost" data-dirty="stk" data-stkset="cost" inputmode="decimal" value="${it.cost ?? ''}" placeholder="for profit"></div>
       <div class="field"><label>Tracking</label><button class="btn ghost" data-act="stk-track" data-id="${it.id}" data-on="0">Stop tracking</button></div>
     </div>
+    <div class="save-bar"><button class="btn ghost" data-act="item-edit" data-id="${it.id}">Edit name / price</button><span class="sub" id="save-stk-note">All changes saved</span><button class="btn gold" id="save-stk" data-act="save-stk" disabled>Save</button></div>
     <h2 style="margin-top:8px">Recent changes</h2>
     ${stkMoves === null ? '<p class="sub">Loading…</p>' : stkMoves.length ? `<div class="moves">${stkMoves.map(moveRow).join('')}</div>` : '<p class="sub">No changes yet.</p>'}
     <button class="btn ghost block" data-act="close-modal" style="margin-top:16px">Close</button>
@@ -473,7 +475,8 @@ async function refresh() {
     if (fresh.length) { beep(); fresh.forEach(o => toast(`New order from ${tname(o.table)}`)); }
     if (parts()[0] === 'report' && role === 'owner') await loadReport();
     if (parts()[0] === 'stock' && role === 'owner') await loadStock();
-    if (!$('#modal').innerHTML) render();
+    // Don't redraw over a modal or over edits that are not saved yet.
+    if (!$('#modal').innerHTML && !document.querySelector('button[id^="save-"]:not(:disabled)')) render();
   } catch (e) { if (token) toast(e.message); }
   refreshing = false;
   if (refreshAgain) { refreshAgain = false; refresh(); }
@@ -1007,12 +1010,13 @@ function viewSettings() {
       <div class="panel">
         ${pushCard()}
         <h2 style="margin-top:22px">Cafe</h2>
-        <div class="field"><label for="upi">UPI ID (for the payment QR)</label><input id="upi" data-set="upi" placeholder="name@bank" value="${esc(st.upi)}"></div>
-        <div class="field"><label for="wa">Owner WhatsApp (with country code)</label><input id="wa" data-set="wa" inputmode="numeric" value="${esc(st.wa)}"></div>
+        <div class="field"><label for="upi">UPI ID (for the payment QR)</label><input id="upi" data-set="upi" data-dirty="cafe" placeholder="name@bank" value="${esc(st.upi)}"></div>
+        <div class="field"><label for="wa">Owner WhatsApp (with country code)</label><input id="wa" data-set="wa" data-dirty="cafe" inputmode="numeric" value="${esc(st.wa)}"></div>
         <div class="row">
-          <div class="field"><label for="op">Owner PIN</label><input id="op" data-set="ownerPin" inputmode="numeric" maxlength="4" value="${esc(st.ownerPin)}"></div>
-          <div class="field"><label for="sp">Staff PIN</label><input id="sp" data-set="staffPin" inputmode="numeric" maxlength="4" value="${esc(st.staffPin)}"></div>
+          <div class="field"><label for="op">Owner PIN</label><input id="op" data-set="ownerPin" data-dirty="cafe" inputmode="numeric" maxlength="4" value="${esc(st.ownerPin)}"></div>
+          <div class="field"><label for="sp">Staff PIN</label><input id="sp" data-set="staffPin" data-dirty="cafe" inputmode="numeric" maxlength="4" value="${esc(st.staffPin)}"></div>
         </div>
+        <div class="save-bar"><span class="sub" id="save-cafe-note">All changes saved</span><button class="btn gold" id="save-cafe" data-act="save-cafe" disabled>Save</button></div>
         <p class="sub">Staff can take orders and settle bills. Only the owner sees the report, QR stickers and settings.</p>
         <p class="sub">Nightly WhatsApp: ${st.waAuto ? 'sends automatically from the server.' : 'one-tap reminder at 10 PM (automatic sending not set up on the server).'}</p>
         <h2 style="margin-top:22px">Demo</h2>
@@ -1023,12 +1027,12 @@ function viewSettings() {
       </div>
       <div class="panel">
         <h2>Menu & prices</h2>
-        <p class="sub" style="margin-top:-6px">The toggle shows an item on the customer QR menu.</p>
+        <p class="sub" style="margin-top:-6px">Tap Edit to change a name or price, hide it from the QR menu, or delete it.</p>
         ${S.cats.map(c => `<div style="color:var(--gold);font-weight:700;font-size:13px;text-transform:uppercase;letter-spacing:.06em;margin:16px 0 6px">${c.name}${c.staffOnly ? ' · counter only' : ''}</div>
           ${S.items.filter(i => i.cat === c.id).map(i => `<div class="line">
-            <span class="nm">${esc(i.name)}</span>
-            ${c.staffOnly ? '' : `<input type="checkbox" class="switch" data-qr="${i.id}" ${i.qr ? 'checked' : ''} aria-label="Show ${esc(i.name)} on QR menu">`}
-            <input class="ipt price" data-price="${i.id}" inputmode="numeric" value="${i.price}" aria-label="${esc(i.name)} price">
+            <span class="nm">${esc(i.name)}${!c.staffOnly && !i.qr ? ' <span class="chip">not on QR</span>' : ''}</span>
+            <b class="pr">${rs(i.price)}</b>
+            <button class="btn ghost small" data-act="item-edit" data-id="${i.id}">Edit</button>
           </div>`).join('')}`).join('')}
         <h2 style="margin-top:22px">Add item</h2>
         <div class="row">
@@ -1084,6 +1088,12 @@ document.addEventListener('click', async e => {
     case 'rep-range': RQ.range = el.dataset.r; repAll = false; return reloadReport();
     case 'rep-step': { if (!INS) return; const base = INS.end, today = INS.today; let d = shiftDay(base, (+el.dataset.n) * SPAN[RQ.range]); if (today && d >= today) d = null; RQ.day = d; return reloadReport(); }
     case 'rep-all': repAll = !repAll; return render();
+    case 'save-cafe': return saveCafe();
+    case 'save-stk': return saveStk();
+    case 'item-edit': return openItemEdit(el.dataset.id);
+    case 'item-save': return saveItem(el.dataset.id);
+    case 'item-del': return confirmItemDel(el.dataset.id);
+    case 'item-del-go': return deleteItem(el.dataset.id);
     case 'send': { const tb = S.tables[t]; if (tb) { tb.sent = { ...tb.lines }; render(); } const r = await op(() => api(`/api/tables/${t}/send`, { method: 'POST' })); if (r) toast(`Order sent · ${r.count} item${r.count === 1 ? '' : 's'}`); return; }
     case 'push-on': return enablePush();
     case 'push-off': return disablePush();
@@ -1143,26 +1153,87 @@ document.addEventListener('input', e => {
   else if (e.target.id === 'op-cash') $('#op-go').disabled = !e.target.value.replace(/\D/g, '');
 });
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && ['stk-actual', 'stk-loose', 'stk-packs', 'stk-supplier', 'stk-bill', 'stk-rm'].includes(e.target.id)) { const b = $('#stk-save') || $('[data-act=stk-remove-save]'); if (b && !b.disabled) b.click(); }
+  if (e.key === 'Enter' && e.target.id?.startsWith('ie-') && $('#save-item') && !$('#save-item').disabled) $('#save-item').click();
   if (e.key === 'Enter' && e.target.id === 'op-cash' && !$('#op-go').disabled) $('#op-go').click();
   if (e.key === 'Enter' && e.target.id === 'cl-cash' && !$('#cl-go').disabled) $('#cl-go').click();
   if (e.key === 'Enter' && e.target.id === 'cash' && !$('#cash-done').disabled) $('#cash-done').click(); if (e.key === 'Escape' && $('#modal').innerHTML) closeModal(); });
-document.addEventListener('change', async e => {
-  const el = e.target;
-  if (el.dataset.stkset && stkItem) {
-    const r = await op(() => api(`/api/stock/${stkItem.id}/settings`, { method: 'PUT', body: { [el.dataset.stkset]: el.value } }));
-    if (r) { toast('Saved'); await loadStock(); }
-    return;
-  }
-  if (el.dataset.set) {
-    const r = await op(() => api('/api/settings', { method: 'PUT', body: { key: el.dataset.set, value: el.value } }));
-    if (r) toast('Saved');
-  } else if (el.dataset.price) {
-    const r = await op(() => api(`/api/items/${el.dataset.price}`, { method: 'PUT', body: { price: el.value } }));
-    if (r) toast('Price updated');
-  } else if (el.dataset.qr) {
-    op(() => api(`/api/items/${el.dataset.qr}`, { method: 'PUT', body: { qr: el.checked } }));
-  }
+// Edits are kept on screen until the Save button is pressed.
+document.addEventListener('input', e => {
+  const g = e.target.dataset?.dirty; if (!g) return;
+  const btn = $('#save-' + g), note = $('#save-' + g + '-note');
+  if (btn) btn.disabled = false;
+  if (note) { note.textContent = 'Not saved yet'; note.classList.add('unsaved'); }
 });
+function savedState(g) {
+  const btn = $('#save-' + g), note = $('#save-' + g + '-note');
+  if (btn) { btn.disabled = true; btn.textContent = 'Save'; }
+  if (note) { note.textContent = 'All changes saved ✓'; note.classList.remove('unsaved'); }
+}
+async function saveCafe() {
+  const btn = $('#save-cafe'); btn.disabled = true; btn.textContent = 'Saving…';
+  const st = S.settings, changed = [...document.querySelectorAll('[data-set]')].filter(el => String(st[el.dataset.set] ?? '') !== el.value.trim());
+  for (const el of changed) {
+    const r = await op(() => api('/api/settings', { method: 'PUT', body: { key: el.dataset.set, value: el.value } }));
+    if (!r) { btn.disabled = false; btn.textContent = 'Save'; el.focus(); return; }
+    st[el.dataset.set] = el.value.trim();
+  }
+  savedState('cafe'); toast(changed.length ? 'Settings saved' : 'Nothing changed');
+}
+async function saveStk() {
+  if (!stkItem) return;
+  const btn = $('#save-stk'); btn.disabled = true; btn.textContent = 'Saving…';
+  const body = Object.fromEntries([...document.querySelectorAll('[data-stkset]')].map(el => [el.dataset.stkset, el.value.trim()]));
+  const r = await op(() => api(`/api/stock/${stkItem.id}/settings`, { method: 'PUT', body }));
+  if (!r) { btn.disabled = false; btn.textContent = 'Save'; return; }
+  await loadStock(); stkItem = stkFind(stkItem.id) || stkItem;
+  savedState('stk'); toast('Stock settings saved');
+}
+
+/* ---------------- edit / delete a menu item (owner) ---------------- */
+function openItemEdit(id) {
+  const it = S.items.find(i => i.id === id); if (!it) return;
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left" role="dialog" aria-label="Edit ${esc(it.name)}">
+    <h1>Edit item</h1><div class="sub" style="margin-bottom:16px">${esc(it.name)}</div>
+    <div class="field"><label for="ie-name">Name</label><input id="ie-name" data-dirty="item" maxlength="60" value="${esc(it.name)}"></div>
+    <div class="field"><label for="ie-te">Telugu name (QR menu)</label><input id="ie-te" data-dirty="item" maxlength="60" value="${esc(it.te || '')}" placeholder="optional"></div>
+    <div class="grid2">
+      <div class="field"><label for="ie-price">Price (₹)</label><input id="ie-price" data-dirty="item" inputmode="numeric" value="${it.price}"></div>
+      <div class="field"><label for="ie-cat">Category</label><select id="ie-cat" data-dirty="item">${S.cats.map(c => `<option value="${c.id}" ${c.id === it.cat ? 'selected' : ''}>${c.name}</option>`).join('')}</select></div>
+    </div>
+    ${it.cat === 'cig' ? '' : `<label class="qr-row"><input type="checkbox" class="switch" id="ie-qr" data-dirty="item" ${it.qr ? 'checked' : ''}><span>Show on the customer QR menu</span></label>`}
+    <div class="row" style="margin-top:6px"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="save-item" data-act="item-save" data-id="${id}" disabled>Save</button></div>
+    <button class="btn danger-ghost block" style="margin-top:14px" data-act="item-del" data-id="${id}">${ico('trash', 16)} Delete item</button>
+  </div></div>`;
+  $('#ie-qr')?.addEventListener('change', () => { $('#save-item').disabled = false; });
+  $('#ie-cat').addEventListener('change', () => { $('#save-item').disabled = false; });
+}
+async function saveItem(id) {
+  const name = $('#ie-name').value.trim(), price = parseInt(($('#ie-price').value || '').replace(/\D/g, ''), 10);
+  if (!name) { $('#ie-name').focus(); return toast('Enter the item name'); }
+  if (!(price > 0)) { $('#ie-price').focus(); return toast('Enter a price above ₹0'); }
+  const body = { name, te: $('#ie-te').value.trim(), price, cat: $('#ie-cat').value };
+  if ($('#ie-qr')) body.qr = $('#ie-qr').checked;
+  const btn = $('#save-item'); btn.disabled = true; btn.textContent = 'Saving…';
+  const r = await op(() => api(`/api/items/${id}`, { method: 'PUT', body }));
+  if (!r) { btn.disabled = false; btn.textContent = 'Save'; return; }
+  closeModal(); toast(`Saved · ${name} ${rs(price)}`);
+  if (parts()[0] === 'stock') { await loadStock(); render(); }
+}
+function confirmItemDel(id) {
+  const it = S.items.find(i => i.id === id); if (!it) return;
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left" role="dialog" aria-label="Delete item">
+    <div class="day-head">${ico('trash', 24)}<div><h1>Delete ${esc(it.name)}?</h1><div class="sub">${rs(it.price)}</div></div></div>
+    <p class="hint" style="margin-top:12px">It will be removed from billing, the QR menu and stock. Past bills and reports still show its sales.</p>
+    <div class="row"><button class="btn ghost" data-act="item-edit" data-id="${id}">Cancel</button><button class="btn danger" data-act="item-del-go" data-id="${id}">${ico('trash', 16)} Delete</button></div>
+  </div></div>`;
+}
+async function deleteItem(id) {
+  const it = S.items.find(i => i.id === id);
+  const r = await op(() => api(`/api/items/${id}`, { method: 'DELETE' }));
+  if (!r) return;
+  closeModal(); toast(`${it ? it.name : 'Item'} deleted`);
+  if (parts()[0] === 'stock') { await loadStock(); render(); }
+}
 
 /* ---------------- clock, timers, 10 PM reminder ---------------- */
 let snoozeUntil = 0;

@@ -440,7 +440,8 @@ table.list tr.cat td { color: var(--gold); font-weight: 700; padding-top: 16px; 
 .item .stk.low { color: var(--gold); }
 .item .stk.out { color: var(--red); }
 @media (max-width: 860px) {
-  .srow { grid-template-columns: 40px minmax(0, 1fr) auto; grid-template-areas: "ic nm qty" "ic chip acts"; row-gap: 8px; }
+  .srow { grid-template-columns: 40px minmax(0, 1fr) auto; grid-template-areas: "ic nm qty" "ic chip chip" "acts acts acts"; row-gap: 8px; }
+  .srow .acts { justify-content: stretch; } .srow .acts .btn:not(.ico-btn) { flex: 1; }
   .srow .ic { grid-area: ic; align-self: start; } .srow .nm { grid-area: nm; } .srow .qty { grid-area: qty; } .srow .chip { grid-area: chip; } .srow .acts { grid-area: acts; }
   .mrow { grid-template-columns: 74px minmax(0, 1fr) 50px; } .mrow .ma { display: none; }
 }
@@ -559,3 +560,19 @@ table.list tr.cat td { color: var(--gold); font-weight: 700; padding-top: 16px; 
   .rep-step { width: 100%; justify-content: space-between; }
   .b-chg { width: 52px; }
 }
+
+/* ---------------- save buttons and item editing ---------------- */
+.save-bar { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin: 6px 0 4px; flex-wrap: wrap; }
+.save-bar .sub { margin-right: auto; }
+.save-bar .btn.gold { min-width: 110px; }
+.save-bar .btn:disabled { opacity: .45; cursor: default; }
+.sub.unsaved { color: var(--gold); font-weight: 600; }
+.line .pr { font-variant-numeric: tabular-nums; min-width: 56px; text-align: right; }
+.line .chip { margin-left: 6px; vertical-align: 1px; }
+.qr-row { display: flex !important; align-items: center; gap: 12px; cursor: pointer; }
+.btn.danger-ghost { background: transparent; color: var(--red); border: 1px solid rgba(240,106,90,.45); }
+.btn.danger-ghost:hover { background: var(--red-soft); }
+#save-item:disabled { opacity: .45; }
+.qr-row { margin: 2px 0 14px; font-size: 14.5px; }
+.qr-row input.switch { width: 42px; height: 24px; min-height: 0; padding: 0; border: 0; border-radius: 12px; flex: none; }
+.btn.ico-btn { padding: 8px 10px; }
