@@ -1,11 +1,13 @@
 // Categories and the starting menu. Prices come from the printed menu; cool drinks
 // and cookies are placeholders the owner edits in Settings.
+// Order matters: billing tabs, menu and reports follow it.
+// Tea & Coffee, Cigarettes, Snacks, then the other products (cool drinks, cookies).
 const CATS = [
   { id: 'tea', name: 'Tea & Coffee', te: 'టీ & కాఫీ' },
+  { id: 'cig', name: 'Cigarettes', te: 'సిగరెట్లు', staffOnly: true },
   { id: 'snacks', name: 'Snacks', te: 'స్నాక్స్' },
   { id: 'drinks', name: 'Cool Drinks', te: 'కూల్ డ్రింక్స్' },
   { id: 'cookies', name: 'Cookies', te: 'కుకీస్' },
-  { id: 'cig', name: 'Cigarettes', te: 'సిగరెట్లు', staffOnly: true },
 ];
 
 const DEFAULT_ITEMS = [

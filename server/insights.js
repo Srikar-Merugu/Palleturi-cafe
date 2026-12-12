@@ -19,22 +19,38 @@ function itemTotals(sales) {
   return m;
 }
 
-function registerInsights(app, { col, auth, ownerOnly, wrap, getItems, bizDay }) {
+function registerInsights(app, { col, auth, ownerOnly, wrap, getItems, bizDay, creditApi }) {
   app.get('/api/insights', auth, ownerOnly, wrap(async (req, res) => {
-    const range = SPAN[req.query.range] ? req.query.range : 'day';
+    let range = SPAN[req.query.range] || req.query.range === 'custom' ? req.query.range : 'day';
     // After midnight while still open, "today" is the day the cafe opened.
     const cal = dayKey(), today = bizDay ? await bizDay() : cal;
     let end = DAY_RE.test(req.query.day || '') ? req.query.day : today;
-    if (end > cal) end = cal;
-    const n = SPAN[range];
-    const start = shift(end, -(n - 1));
+    let start, n;
+    if (range === 'custom') {
+      // Any dates the owner picks (up to a year at a time).
+      let a = DAY_RE.test(req.query.start || '') ? req.query.start : today, b = DAY_RE.test(req.query.end || '') ? req.query.end : a;
+      if (a > b) [a, b] = [b, a];
+      if (b > cal) b = cal;
+      if (a > b) a = b;
+      n = Math.round((new Date(b + 'T12:00:00Z') - new Date(a + 'T12:00:00Z')) / 86400000) + 1;
+      if (n > 366) { a = shift(b, -365); n = 366; }
+      start = a; end = b;
+      if (n === 1) range = 'day';
+    } else {
+      if (end > cal) end = cal;
+      n = SPAN[range];
+      start = shift(end, -(n - 1));
+    }
     const pEnd = shift(start, -1), pStart = shift(pEnd, -(n - 1));
 
-    const [sales, prev, voids, items] = await Promise.all([
+    const [sales, prev, voids, items, creditIn, outst, qrOrders] = await Promise.all([
       col('sales').find({ day: { $gte: start, $lte: end } }).toArray(),
       col('sales').find({ day: { $gte: pStart, $lte: pEnd } }).toArray(),
       col('voids').find({ day: { $gte: start, $lte: end } }).sort({ at: -1 }).toArray(),
       getItems(),
+      creditApi.collectedBetween(start, end),
+      creditApi.outstandingTotal(),
+      col('qr_orders').countDocuments({ day: { $gte: start, $lte: end } }),
     ]);
     const r = summarize(sales);
     const p = summarize(prev);
@@ -54,7 +70,7 @@ function registerInsights(app, { col, auth, ownerOnly, wrap, getItems, bizDay })
     const rising = moves.filter((m) => m.diff >= 2 && m.prevQty).sort((a, b) => b.diff - a.diff).slice(0, 5);
     const falling = moves.filter((m) => m.diff <= -2).sort((a, b) => a.diff - b.diff).slice(0, 5);
     // On the menu but nothing sold in the whole period.
-    const notSelling = range === 'day' ? [] : items.filter((i) => !now[i._id]).map((i) => ({ id: i._id, name: i.name, cat: i.cat }));
+    const notSelling = n === 1 ? [] : items.filter((i) => !now[i._id]).map((i) => ({ id: i._id, name: i.name, cat: i.cat }));
 
     const daily = [];
     for (let d = start; d <= end; d = shift(d, 1)) daily.push({ day: d, total: 0, bills: 0 });
@@ -62,13 +78,17 @@ function registerInsights(app, { col, auth, ownerOnly, wrap, getItems, bizDay })
     const best = daily.reduce((a, d) => (d.total > (a?.total || 0) ? d : a), null);
 
     res.json({
-      range, start, end, today, prevStart: pStart, prevEnd: pEnd,
+      range, days: n, start, end, today, prevStart: pStart, prevEnd: pEnd,
       total: r.total, bills: r.bills, upi: r.upi, cash: r.cash, profit: r.profit,
+      split: r.split, methods: r.methods, credit: r.credit, creditBills: r.creditBills,
+      creditIn, outstanding: outst.amount, outstandingBills: outst.bills, qrOrders,
+      // Money actually received in these days: cash and UPI from bills plus credit collected.
+      received: { cash: r.cash + creditIn.cash, upi: r.upi + creditIn.upi },
       avgBill: r.bills ? Math.round(r.total / r.bills) : 0,
       prev: { total: p.total, bills: p.bills, avgBill: p.bills ? Math.round(p.total / p.bills) : 0 },
       change: { total: pct(r.total, p.total), bills: pct(r.bills, p.bills) },
       byHour: r.byHour, peak: r.peak, groups: r.groups,
-      daily: range === 'day' ? [] : daily, bestDay: best && best.total ? best : null,
+      daily: n === 1 ? [] : daily, bestDay: best && best.total ? best : null,
       items: ranked, rising, falling, notSelling,
       voids: { count: voids.length, amount: voids.reduce((a, v) => a + v.total, 0), list: voids.slice(0, 30) },
     });

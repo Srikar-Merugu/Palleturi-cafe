@@ -3,20 +3,41 @@ const crypto = require('node:crypto');
 const express = require('express');
 const { MongoClient, ObjectId } = require('mongodb');
 const { CATS, DEFAULT_ITEMS } = require('./menu');
-const { dayKey, hourOf, timeLabel } = require('./time');
+const { dayKey, hourOf, timeLabel, dayLabel } = require('./time');
 const { summarize, reportText } = require('./report');
 const { sendWhatsApp, whatsappConfigured } = require('./whatsapp');
 const { notifyOwners, pushConfigured } = require('./push');
 const { registerStock, stockDefaults, isOut } = require('./stock');
 const { registerInsights } = require('./insights');
+const { registerCredit, Fail } = require('./credit');
 
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017';
 const DB_NAME = process.env.MONGODB_DB || 'palleturi';
 const TABLE_COUNT = parseInt(process.env.TABLE_COUNT || '12', 10);
 const REPORT_HOUR = parseInt(process.env.REPORT_HOUR || '22', 10); // 22 = 10 PM cafe time
+// Demo data, "clear all bills" and the test notification are for development only.
+const DEV_TOOLS = process.env.ENABLE_DEV_TOOLS === '1';
 
-let db;
+let db, client, txnOK = false;
 const col = (name) => db.collection(name);
+
+// Run fn(session) as one MongoDB transaction: either everything is saved or nothing is.
+// Atlas (a replica set) supports this. A plain local mongod does not; then fn runs without a
+// session and the single-document guards (findOneAndDelete, balance checks) still apply.
+async function withTxn(fn) {
+  if (!txnOK) return fn(undefined);
+  const session = client.startSession();
+  try {
+    let out;
+    await session.withTransaction(async () => { out = await fn(session); }, { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } });
+    return out;
+  } finally { await session.endSession(); }
+}
+// Next number in a sequence (bill numbers, QR order numbers).
+async function nextSeq(name, start, session) {
+  const r = await col('counters').findOneAndUpdate({ _id: name }, [{ $set: { seq: { $add: [{ $ifNull: ['$seq', start] }, 1] } } }], { upsert: true, returnDocument: 'after', session });
+  return r.seq;
+}
 
 /* ---------------- database setup ---------------- */
 // Connect once per server instance and reuse it (serverless functions are reused between requests).
@@ -26,9 +47,13 @@ function connect() {
   return ready;
 }
 async function setup() {
-  const client = new MongoClient(MONGODB_URI, { maxPoolSize: 5 });
+  client = new MongoClient(MONGODB_URI, { maxPoolSize: 5 });
   await client.connect();
   db = client.db(DB_NAME);
+  try {
+    const h = await db.admin().command({ hello: 1 });
+    txnOK = process.env.DISABLE_TRANSACTIONS !== '1' && Boolean(h.setName || h.msg === 'isdbgrid');
+  } catch (e) { txnOK = false; }
   await col('sessions').createIndex({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 });
   await col('attempts').createIndex({ at: 1 }, { expireAfterSeconds: 5 * 60 });
   await col('sales').createIndex({ day: 1 });
@@ -37,6 +62,13 @@ async function setup() {
   await col('closings').createIndex({ day: 1, at: -1 });
   await col('openings').createIndex({ day: 1, at: -1 });
   await col('voids').createIndex({ day: 1, at: -1 });
+  await col('sales').createIndex({ key: 1 }, { unique: true, partialFilterExpression: { key: { $type: 'string' } } });
+  await col('qr_orders').createIndex({ ref: 1 }, { unique: true });
+  await col('qr_orders').createIndex({ key: 1 }, { unique: true, partialFilterExpression: { key: { $type: 'string' } } });
+  await col('qr_orders').createIndex({ day: 1 });
+  await creditApi.indexes();
+  await col('counters').updateOne({ _id: 'bill' }, { $setOnInsert: { seq: 0 } }, { upsert: true });
+  await col('counters').updateOne({ _id: 'qr' }, { $setOnInsert: { seq: 1000 } }, { upsert: true });
   if (!(await col('items').countDocuments())) await col('items').insertMany(DEFAULT_ITEMS);
   await stockApi.migrate();
   await col('stock_moves').createIndex({ item: 1, at: -1 });
@@ -46,7 +78,7 @@ async function setup() {
     { $setOnInsert: { upi: '', wa: '919398895450', ownerPin: process.env.OWNER_PIN || '1234', staffPin: process.env.STAFF_PIN || '0000', lastReport: '', lastAutoReport: '' } },
     { upsert: true },
   );
-  console.log(`MongoDB connected (${DB_NAME})`);
+  console.log(`MongoDB connected (${DB_NAME})${txnOK ? ' · transactions on' : ' · transactions not available (standalone server)'}`);
 }
 const getSettings = () => col('settings').findOne({ _id: 'cafe' });
 // Deleted items are only hidden (deleted: true), so old bills and reports keep their names.
@@ -108,12 +140,24 @@ async function auth(req, res, next) {
     const s = token && (await col('sessions').findOne({ _id: String(token) }));
     if (!s) return bad(res, 'Please log in again', 401);
     req.role = s.role;
+    req.token = String(token);
+    // Named operators: checked on every request, so a removed operator is logged out at once.
+    if (s.opId) {
+      const op = await col('operators').findOne({ _id: s.opId, active: true });
+      if (!op) { await col('sessions').deleteOne({ _id: s._id }); return bad(res, 'Please log in again', 401); }
+      req.op = op;
+    }
+    req.name = req.op ? req.op.name : s.role === 'owner' ? 'Owner' : 'Staff';
     next();
   } catch (e) { next(e); }
 }
 const ownerOnly = (req, res, next) => (req.role === 'owner' ? next() : bad(res, 'Owner only', 403));
-const stockApi = registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notifyOwners, dayKey });
-registerInsights(app, { col, auth, ownerOnly, wrap, getItems, bizDay: () => bizDay() });
+// Who did it: role (owner / staff) for permissions, byName for people to read.
+const who = (req) => ({ by: req.role, byName: req.name || req.role, ...(req.op ? { opId: String(req.op._id) } : {}) });
+const devOnly = (req, res, next) => (DEV_TOOLS ? next() : bad(res, 'Not found', 404));
+const stockApi = registerStock(app, { col, auth, ownerOnly, wrap, bad, broadcast, notifyOwners, dayKey, withTxn, who });
+const creditApi = registerCredit(app, { col, auth, ownerOnly, wrap, bad, broadcast, withTxn, who, dayKey, dayState: () => dayState(), getSettings: () => getSettings(), notifyOwners, rs });
+registerInsights(app, { col, auth, ownerOnly, wrap, getItems, bizDay: () => bizDay(), creditApi });
 
 /* ---------------- public: customer QR menu ---------------- */
 app.get('/api/menu', wrap(async (req, res) => {
@@ -121,28 +165,69 @@ app.get('/api/menu', wrap(async (req, res) => {
   res.json({ open: (await dayState()).status === 'open', tableCount: TABLE_COUNT, cats: CATS.filter((c) => !c.staffOnly), items: items.map(itemOut) });
 }));
 
+// Customer sends a QR order. Every order is kept in qr_orders (the customer's confirmation page
+// reads it back by its private ref); "orders" is the counter's queue of orders not yet accepted.
+// The browser sends a key per order so a double tap or a retry never creates a second order.
 app.post('/api/orders', requireOpen(true), wrap(async (req, res) => {
   const table = Number(req.body?.table);
   const raw = req.body?.lines;
   if (!validTable(table)) return bad(res, 'Unknown table');
   if (!raw || typeof raw !== 'object') return bad(res, 'Empty order');
+  const key = typeof req.body?.key === 'string' && /^[\w-]{8,64}$/.test(req.body.key) ? req.body.key : null;
+  if (key) {
+    const prev = await col('qr_orders').findOne({ key });
+    if (prev) return res.json({ ok: true, id: String(prev.orderId || ''), ref: prev.ref, no: prev.no, duplicate: true });
+  }
   if (limited(req, 'order', 6, 60 * 1000)) return bad(res, 'Too many orders, please wait a minute', 429);
   const items = await getItems();
-  const lines = {};
+  const lines = {}, snap = [];
   let soldOut = 0;
   for (const [id, q] of Object.entries(raw).slice(0, 40)) {
     const it = items.find((i) => i._id === id);
     const qty = Math.floor(Number(q));
     if (it && isOut(it)) { soldOut++; continue; }
-    if (!it || !it.qr || it.cat === 'cig' || !(qty > 0 && qty <= 20)) continue;
+    if (!it || !it.qr || CATS.find((c) => c.id === it.cat)?.staffOnly || !(qty > 0 && qty <= 20)) continue;
+    const left = await stockApi.available(it);
+    if (left !== null && qty > left) return bad(res, left <= 0 ? `Sorry, ${it.name} just ran out. Please remove it and order again.` : `Sorry, only ${left} ${it.name} left. Please change the quantity.`, 409);
     lines[id] = qty;
+    snap.push({ id, name: it.name, te: it.te || '', price: it.price, qty });
   }
   if (!Object.keys(lines).length) return bad(res, soldOut ? 'Sorry, that item just ran out. Please choose something else.' : 'Empty order');
-  const order = { table, lines, at: Date.now() };
-  const r = await col('orders').insertOne(order);
+  const note = String(req.body?.note || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const now = new Date();
+  const ref = crypto.randomBytes(12).toString('hex');
+  const total = snap.reduce((a, l) => a + l.price * l.qty, 0);
+  let rec;
+  try {
+    rec = await withTxn(async (s) => {
+      const no = await nextSeq('qr', 1000, s);
+      const o = await col('orders').insertOne({ table, lines, note, no, ref, at: now.getTime() }, { session: s });
+      const doc = { ref, no, table, lines: snap, total, note, status: 'sent', orderId: o.insertedId, at: now.getTime(), day: dayKey(now), ...(key ? { key } : {}) };
+      await col('qr_orders').insertOne(doc, { session: s });
+      return doc;
+    });
+  } catch (e) {
+    if (e.code === 11000 && key) { const prev = await col('qr_orders').findOne({ key }); if (prev) return res.json({ ok: true, ref: prev.ref, no: prev.no, duplicate: true }); }
+    throw e;
+  }
   await broadcast();
-  await logAndNotify({ table, lines, source: 'qr', by: 'customer', title: `📱 QR order · ${placeName(table)}` });
-  res.json({ ok: true, id: r.insertedId });
+  await logAndNotify({ table, lines, source: 'qr', by: 'customer', title: `📱 QR order #${rec.no} · ${placeName(table)}` });
+  res.json({ ok: true, id: String(rec.orderId), ref: rec.ref, no: rec.no });
+}));
+
+// The customer's confirmation page: what was ordered, from the saved order (works after a refresh).
+const STATUS_TEXT = { sent: 'Sent to the counter', accepted: 'Accepted', rejected: 'Not accepted' };
+app.get('/api/orders/public/:ref', wrap(async (req, res) => {
+  if (!/^[a-f0-9]{24}$/.test(req.params.ref)) return bad(res, 'Order not found', 404);
+  if (limited(req, 'order-view', 120, 60 * 1000)) return bad(res, 'Too many requests, please wait a minute', 429);
+  const o = await col('qr_orders').findOne({ ref: req.params.ref });
+  if (!o) return bad(res, 'Order not found', 404);
+  res.set('Cache-Control', 'no-store').json({
+    cafe: 'Palleturi Cafe', no: o.no, table: o.table, place: placeName(o.table),
+    lines: o.lines.map((l) => ({ name: l.name, te: l.te, price: l.price, qty: l.qty, amount: l.price * l.qty })),
+    total: o.total, note: o.note || '', status: o.status, statusText: STATUS_TEXT[o.status] || o.status,
+    at: o.at, date: dayLabel(dayKey(new Date(o.at))), time: timeLabel(new Date(o.at)), updatedAt: o.updatedAt || null,
+  });
 }));
 
 /* ---------------- login ---------------- */
@@ -152,11 +237,13 @@ app.post('/api/login', wrap(async (req, res) => {
   if ((await col('attempts').countDocuments({ ip })) >= 8) return bad(res, 'Too many tries. Wait 5 minutes.', 429);
   const pin = String(req.body?.pin || '');
   const st = await getSettings();
-  const role = pin === st.ownerPin ? 'owner' : pin === st.staffPin ? 'staff' : null;
+  let role = pin === st.ownerPin ? 'owner' : pin === st.staffPin ? 'staff' : null;
+  let op = null;
+  if (!role && /^\d{4}$/.test(pin)) { op = await col('operators').findOne({ pin, active: true }); if (op) role = 'staff'; }
   if (!role) { await col('attempts').insertOne({ ip, at: new Date() }); return bad(res, 'Wrong PIN', 401); }
   const token = crypto.randomBytes(24).toString('hex');
-  await col('sessions').insertOne({ _id: token, role, createdAt: new Date() });
-  res.json({ token, role });
+  await col('sessions').insertOne({ _id: token, role, createdAt: new Date(), ...(op ? { opId: op._id, name: op.name } : {}) });
+  res.json({ token, role, name: op ? op.name : role === 'owner' ? 'Owner' : 'Staff' });
 }));
 app.post('/api/logout', auth, wrap(async (req, res) => {
   await col('sessions').deleteOne({ _id: (req.headers.authorization || '').replace(/^Bearer /, '') });
@@ -175,23 +262,30 @@ app.get('/api/state', auth, wrap(async (req, res) => {
   // the rest, the screen sees a newer counter on its next check and reloads again.
   const st = await getSettings();
   const [items, tables, orders] = await Promise.all([getItems(), col('tables').find().toArray(), col('orders').find().sort({ at: 1 }).toArray()]);
-  const settings = { upi: st.upi, wa: st.wa, lastReport: st.lastReport, waAuto: whatsappConfigured(), lastFloat: st.lastFloat || 0 };
+  const settings = { upi: st.upi, wa: st.wa, lastReport: st.lastReport, waAuto: whatsappConfigured(), lastFloat: st.lastFloat || 0, staffCollectCredit: st.staffCollectCredit !== false, creditDueDays: Number.isInteger(st.creditDueDays) ? st.creditDueDays : 7, devTools: DEV_TOOLS };
   // Today's closing, if the cafe was closed (difference only for the owner: staff count "blind").
   const ds = await dayState();
   const c = ds.closing, o = ds.opening;
-  const opening = o ? { at: o.at, float: o.float, by: o.by, reopen: !!o.reopen } : null;
-  const closing = c ? { at: c.at, counted: c.counted, by: c.by, ...(req.role === 'owner' ? { diff: c.diff, expected: c.expected } : {}) } : null;
+  const opening = o ? { at: o.at, float: o.float, by: o.byName || o.by, reopen: !!o.reopen } : null;
+  const closing = c ? { at: c.at, counted: c.counted, by: c.byName || c.by, ...(req.role === 'owner' ? { diff: c.diff, expected: c.expected } : {}) } : null;
   if (req.role === 'owner') Object.assign(settings, { ownerPin: st.ownerPin, staffPin: st.staffPin });
   // Today's takings, owner only (staff don't see revenue).
   let today = null;
   if (req.role === 'owner') {
-    const [agg] = await col('sales').aggregate([{ $match: { day: ds.day } }, { $group: { _id: null, total: { $sum: '$total' }, bills: { $sum: 1 }, cash: { $sum: { $cond: [{ $eq: ['$method', 'Cash'] }, '$total', 0] } }, upi: { $sum: { $cond: [{ $eq: ['$method', 'UPI'] }, '$total', 0] } } } }]).toArray();
-    today = { total: agg?.total || 0, bills: agg?.bills || 0, cash: agg?.cash || 0, upi: agg?.upi || 0 };
+    const [agg] = await col('sales').aggregate([{ $match: { day: ds.day } }, { $group: { _id: null, total: { $sum: '$total' }, bills: { $sum: 1 }, cash: { $sum: CASH_EXPR }, upi: { $sum: UPI_EXPR }, credit: { $sum: { $ifNull: ['$credit', 0] } } } }]).toArray();
+    const cin = await creditApi.collectedBetween(ds.day, ds.day);
+    today = { total: agg?.total || 0, bills: agg?.bills || 0, cash: agg?.cash || 0, upi: agg?.upi || 0, credit: agg?.credit || 0, creditInCash: cin.cash, creditInUpi: cin.upi };
     // Cash taken since the latest Open/Reopen: what tonight's cash check adds to the opening cash.
-    today.cashSinceOpen = o ? await cashSince(ds.day, o.at) : today.cash;
+    if (o) {
+      today.cashSalesSinceOpen = await cashSince(ds.day, o.at);
+      today.creditCashSinceOpen = await creditApi.cashCollectedSince(ds.day, o.at);
+    } else { today.cashSalesSinceOpen = today.cash; today.creditCashSinceOpen = cin.cash; }
+    today.cashSinceOpen = today.cashSalesSinceOpen + today.creditCashSinceOpen;
   }
   res.json({
     role: req.role,
+    me: { role: req.role, name: req.name, operator: !!req.op },
+    perms: { collectCredit: req.role === 'owner' || (req.op ? !!req.op.canCollectCredit : st.staffCollectCredit !== false) },
     tableCount: TABLE_COUNT,
     reportHour: REPORT_HOUR,
     rev: st.rev || 0,
@@ -203,7 +297,7 @@ app.get('/api/state', auth, wrap(async (req, res) => {
     items: items.map(itemOut),
     tables: Object.fromEntries(tables.map((t) => [t._id, { lines: t.lines, sent: t.sent || {}, opened: t.opened }])),
     pushKey: process.env.VAPID_PUBLIC_KEY || null,
-    pending: orders.map((o) => ({ id: String(o._id), table: o.table, lines: o.lines, at: o.at })),
+    pending: orders.map((o) => ({ id: String(o._id), table: o.table, lines: o.lines, at: o.at, no: o.no || null, note: o.note || '' })),
     settings,
   });
 }));
@@ -211,7 +305,13 @@ app.get('/api/state', auth, wrap(async (req, res) => {
 app.post('/api/tables/:t/lines', auth, requireOpen(), wrap(async (req, res) => {
   const t = Number(req.params.t), id = req.body?.id, d = Number(req.body?.d);
   if (!validTable(t) || !validId(id) || ![1, -1].includes(d)) return bad(res, 'Bad request');
-  if (d > 0 && !(await col('items').findOne({ _id: id, deleted: { $ne: true } }))) return bad(res, 'Unknown item');
+  const it = d > 0 ? await col('items').findOne({ _id: id, deleted: { $ne: true } }) : null;
+  if (d > 0 && !it) return bad(res, 'Unknown item');
+  // Don't bill more than is in stock. The owner may override (force) for stock that came in but isn't entered yet.
+  if (d > 0 && !(req.role === 'owner' && req.body?.force === true)) {
+    const left = await stockApi.available(it);
+    if (left !== null && left < 1) return res.status(409).json({ error: left <= 0 && it.stock <= 0 ? `${it.name} is out of stock` : `No more ${it.name} in stock (all ${it.stock} are on open bills)`, stock: true, canForce: req.role === 'owner' });
+  }
   const key = 'lines.' + id;
   if (d > 0) {
     await col('tables').updateOne({ _id: t }, { $inc: { [key]: 1 }, $setOnInsert: { opened: Date.now() } }, { upsert: true });
@@ -262,43 +362,118 @@ app.post('/api/tables/:t/clear', auth, requireOpen(), wrap(async (req, res) => {
     return { id, name: it.name, price: it.price, qty, sent: Math.min(qty, tb.sent?.[id] || 0) };
   });
   const now = new Date();
-  const v = { table: t, lines, total: lines.reduce((a, l) => a + l.price * l.qty, 0), reason, by: req.role, at: now.getTime(), day: req.day || dayKey(now), opened: tb.opened || null };
+  const v = { table: t, lines, total: lines.reduce((a, l) => a + l.price * l.qty, 0), reason, ...who(req), at: now.getTime(), day: req.day || dayKey(now), opened: tb.opened || null };
   await col('voids').insertOne(v);
   await broadcast();
   if (v.total) await notifyOwners(col, {
-    title: `⚠️ ${placeName(t)} bill ${rs(v.total)} cleared by ${req.role}`,
+    title: `⚠️ ${placeName(t)} bill ${rs(v.total)} cleared by ${req.name}`,
     body: `Reason: ${reason} · ${lines.map((l) => `${l.qty} × ${l.name}`).join(', ')}`,
     url: '/#/report', tag: `void-${t}-${v.at}`,
   });
   res.json({ ok: true, total: v.total });
 }));
 
+// Settle a bill. method: Cash | UPI | Split (cash + UPI) | Credit (customer pays later, maybe part now).
+// The bill, its payment, the credit record and the stock deduction are saved in one transaction,
+// and the table is taken with findOneAndDelete, so a bill can only ever be settled once.
+const PAY_METHODS = ['Cash', 'UPI', 'Split', 'Credit'];
+const wholeRupees = (v) => (v === undefined || v === null || v === '' ? 0 : Number(v));
+function parsePayment(b, total) {
+  const method = PAY_METHODS.includes(b?.method) ? b.method : 'Cash';
+  if (method === 'Cash') return { method, cash: total, upi: 0, credit: 0 };
+  if (method === 'UPI') return { method, cash: 0, upi: total, credit: 0 };
+  const cash = wholeRupees(b.cash), upi = wholeRupees(b.upi);
+  if (!Number.isInteger(cash) || !Number.isInteger(upi)) return { error: 'Amounts must be whole rupees' };
+  if (cash < 0 || upi < 0) return { error: 'Amounts can’t be negative' };
+  if (method === 'Split') {
+    if (cash + upi > total) return { error: `Cash + UPI is ${rs(cash + upi)}, more than the bill ${rs(total)}. Enter only the bill amount.` };
+    if (cash + upi < total) return { error: `Cash + UPI is ${rs(cash + upi)}, ${rs(total - cash - upi)} short of the bill. Put the rest on credit if the customer pays later.` };
+    if (!cash || !upi) return { error: 'For split, enter both a cash and a UPI amount' };
+    return { method, cash, upi, credit: 0 };
+  }
+  // Credit: anything paid now is cash/UPI, the rest is owed.
+  if (cash + upi >= total) return { error: 'The customer is paying everything now. Use Cash, UPI or Split instead of credit.' };
+  return { method, cash, upi, credit: total - cash - upi };
+}
+const billLines = (tb, items) => Object.entries(tb.lines || {}).filter(([, q]) => q > 0).map(([id, qty]) => {
+  const it = items.find((i) => i._id === id) || { name: id, cat: 'tea', price: 0 };
+  return { id, name: it.name, cat: it.cat, price: it.price, cost: it.cost ?? null, qty };
+});
+const saleOut = (sale, id, extra = {}) => ({ ok: true, id: String(id), billNo: sale.billNo ?? null, total: sale.total, method: sale.method, cash: sale.cash, upi: sale.upi, credit: sale.credit || 0, ...extra });
+
 app.post('/api/tables/:t/settle', auth, requireOpen(), wrap(async (req, res) => {
-  const t = Number(req.params.t), method = req.body?.method === 'UPI' ? 'UPI' : 'Cash';
-  const tb = await col('tables').findOneAndDelete({ _id: t });
-  if (!tb) return bad(res, 'This table has no bill', 404);
+  const t = Number(req.params.t);
+  if (!validTable(t)) return bad(res, 'Unknown table');
+  const b = req.body || {};
+  const key = typeof b.key === 'string' && /^[\w-]{8,64}$/.test(b.key) ? b.key : null;
+  // Same request again (double tap, network retry): answer with the bill already saved.
+  if (key) { const prev = await col('sales').findOne({ key }); if (prev) return res.json(saleOut(prev, prev._id, { duplicate: true })); }
   const items = await getItems();
-  const lines = Object.entries(tb.lines || {}).filter(([, q]) => q > 0).map(([id, qty]) => {
-    const it = items.find((i) => i._id === id) || { name: id, cat: 'tea', price: 0 };
-    return { id, name: it.name, cat: it.cat, price: it.price, cost: it.cost ?? null, qty };
-  });
-  const now = new Date();
-  const sale = { table: t, lines, total: lines.reduce((a, l) => a + l.price * l.qty, 0), method, at: now.getTime(), day: req.day || dayKey(now), by: req.role };
-  const ins = await col('sales').insertOne(sale);
-  await stockApi.deductForSale(lines, String(ins.insertedId), req.role);
+  const peek = await col('tables').findOne({ _id: t });
+  if (!peek) return bad(res, 'This table has no bill', 404);
+  const total = billLines(peek, items).reduce((a, l) => a + l.price * l.qty, 0);
+  // The screen sends the total it showed. If another phone changed the bill, stop.
+  if (b.expect !== undefined && Number(b.expect) !== total) return bad(res, `The bill changed to ${rs(total)}. Please check it and settle again.`, 409);
+  const pay = parsePayment(b, total);
+  if (pay.error) return bad(res, pay.error);
+  let customer = null;
+  if (pay.method === 'Credit') {
+    customer = creditApi.parseCustomer(b.customer);
+    if (customer.error) return bad(res, customer.error);
+  }
+  const w = who(req), now = new Date();
+  let out;
+  try {
+    out = await withTxn(async (s) => {
+      const tb = await col('tables').findOneAndDelete({ _id: t }, { session: s });
+      if (!tb) throw new Fail('This bill was already settled', 404);
+      const lines = billLines(tb, items);
+      const sum = lines.reduce((a, l) => a + l.price * l.qty, 0);
+      if (sum !== total) throw new Fail(`The bill changed to ${rs(sum)}. Please check it and settle again.`, 409);
+      const billNo = await nextSeq('bill', 0, s);
+      const sale = { table: t, lines, total, method: pay.method, cash: pay.cash, upi: pay.upi, credit: pay.credit, billNo, at: now.getTime(), day: req.day || dayKey(now), ...w, ...(key ? { key } : {}) };
+      const ins = await col('sales').insertOne(sale, { session: s });
+      let cr = null;
+      if (pay.method === 'Credit') {
+        cr = await creditApi.createCredit({ customer, sale, saleId: ins.insertedId, paidCash: pay.cash, paidUpi: pay.upi, w, key }, s);
+        await col('sales').updateOne({ _id: ins.insertedId }, { $set: { creditId: cr.creditId, customerId: cr.customer._id, customerName: cr.customer.name } }, { session: s });
+      }
+      const alerts = await stockApi.deductForSale(lines, String(ins.insertedId), w, s);
+      return { sale, id: ins.insertedId, cr, alerts };
+    });
+  } catch (e) {
+    if (e instanceof Fail) return bad(res, e.message, e.status);
+    if (e.code === 11000 && key) { const prev = await col('sales').findOne({ key }); if (prev) return res.json(saleOut(prev, prev._id, { duplicate: true })); }
+    throw e;
+  }
+  const { sale } = out;
   await broadcast();
+  await stockApi.sendAlerts(out.alerts);
+  const how = sale.method === 'Split' ? `Cash ${rs(sale.cash)} + UPI ${rs(sale.upi)}`
+    : sale.method === 'Credit' ? `Credit ${rs(sale.credit)} · ${out.cr.customer.name}${sale.cash + sale.upi ? ` (paid ${rs(sale.cash + sale.upi)} now)` : ''}` : sale.method;
   await notifyOwners(col, {
-    title: `✅ ${placeName(t)} paid ${rs(sale.total)} · ${method}`,
-    body: lines.map((l) => `${l.qty} × ${l.name}`).join(', '),
-    url: '/#/', tag: `paid-${t}-${sale.at}`,
+    title: `${sale.method === 'Credit' ? '📒' : '✅'} ${placeName(t)} ${sale.method === 'Credit' ? 'on credit' : 'paid'} ${rs(sale.total)} · ${how}`,
+    body: sale.lines.map((l) => `${l.qty} × ${l.name}`).join(', ') + ` · by ${w.byName}`,
+    url: sale.method === 'Credit' ? '/#/credit' : '/#/', tag: `paid-${t}-${sale.at}`,
   });
-  res.json({ ok: true, total: sale.total, method });
+  res.json(saleOut(sale, out.id, out.cr ? { creditId: String(out.cr.creditId), customer: out.cr.customer.name } : {}));
 }));
 
 app.post('/api/orders/:id/accept', auth, requireOpen(), wrap(async (req, res) => {
   if (!ObjectId.isValid(req.params.id)) return bad(res, 'Bad order');
+  // Stock check before taking the order off the queue (owner can override).
+  const pend = await col('orders').findOne({ _id: new ObjectId(req.params.id) });
+  if (!pend) return bad(res, 'Order already handled', 404);
+  if (!(req.role === 'owner' && req.body?.force === true)) {
+    for (const [id, q] of Object.entries(pend.lines || {})) {
+      const it = await col('items').findOne({ _id: id });
+      const left = await stockApi.available(it);
+      if (left !== null && q > left) return res.status(409).json({ error: left <= 0 ? `${it.name} is out of stock. Reject the order or tell the customer.` : `Only ${left} ${it.name} left, the order wants ${q}.`, stock: true, canForce: req.role === 'owner' });
+    }
+  }
   const o = await col('orders').findOneAndDelete({ _id: new ObjectId(req.params.id) });
   if (!o) return bad(res, 'Order already handled', 404);
+  if (o.ref) await col('qr_orders').updateOne({ ref: o.ref }, { $set: { status: 'accepted', updatedAt: Date.now(), ...who(req) } });
   // The owner was already notified when the customer ordered, so mark these as sent.
   const inc = Object.fromEntries(Object.entries(o.lines).flatMap(([id, q]) => [['lines.' + id, q], ['sent.' + id, q]]));
   await col('tables').updateOne({ _id: o.table }, { $inc: inc, $setOnInsert: { opened: Date.now() } }, { upsert: true });
@@ -308,7 +483,8 @@ app.post('/api/orders/:id/accept', auth, requireOpen(), wrap(async (req, res) =>
 
 app.post('/api/orders/:id/reject', auth, wrap(async (req, res) => {
   if (!ObjectId.isValid(req.params.id)) return bad(res, 'Bad order');
-  await col('orders').deleteOne({ _id: new ObjectId(req.params.id) });
+  const o = await col('orders').findOneAndDelete({ _id: new ObjectId(req.params.id) });
+  if (o?.ref) await col('qr_orders').updateOne({ ref: o.ref }, { $set: { status: 'rejected', updatedAt: Date.now(), ...who(req) } });
   await broadcast();
   res.json({ ok: true });
 }));
@@ -321,10 +497,10 @@ app.post('/api/day/open', auth, wrap(async (req, res) => {
   if (ds.status === 'open') return bad(res, 'The cafe is already open');
   if (ds.status === 'closed') return bad(res, 'The cafe was closed today. Only the owner can reopen it.');
   const day = dayKey(), now = Date.now();
-  await col('openings').insertOne({ day, float, by: req.role, at: now });
+  await col('openings').insertOne({ day, float, ...who(req), at: now });
   await col('settings').updateOne({ _id: 'cafe' }, { $set: { lastFloat: float } });
   await broadcast();
-  await notifyOwners(col, { title: `☀️ Cafe opened · ${timeLabel(new Date(now))}`, body: `Opening cash in drawer: ${rs(float)} (by ${req.role})`, url: '/#/', tag: 'opened-' + day });
+  await notifyOwners(col, { title: `☀️ Cafe opened · ${timeLabel(new Date(now))}`, body: `Opening cash in drawer: ${rs(float)} (by ${req.name})`, url: '/#/', tag: 'opened-' + day });
   res.json({ ok: true, float, at: now });
 }));
 
@@ -333,7 +509,7 @@ app.post('/api/day/reopen', auth, ownerOnly, wrap(async (req, res) => {
   const ds = await dayState();
   if (ds.status !== 'closed') return bad(res, 'The cafe is not closed');
   const now = Date.now();
-  await col('openings').insertOne({ day: dayKey(), float: ds.closing.counted, by: req.role, at: now, reopen: true });
+  await col('openings').insertOne({ day: ds.day, float: ds.closing.counted, ...who(req), at: now, reopen: true });
   await broadcast();
   res.json({ ok: true, float: ds.closing.counted });
 }));
@@ -353,9 +529,12 @@ app.post('/api/day/close', auth, wrap(async (req, res) => {
   const day = ds.day;
   const sales = await col('sales').find({ day }).toArray();
   const sum = summarize(sales);
+  // Physical cash only: opening cash + cash part of bills + cash collected against credit. UPI is never counted here.
   const cashSales = await cashSince(day, opened.at);
-  const expected = float + cashSales;
-  const closing = { day, counted, float, expected, cashSales, diff: counted - expected, note, by: req.role, at: Date.now(), openedAt: opened?.at || null, openedBy: opened?.by || null, total: sum.total, upi: sum.upi, cash: sum.cash, bills: sum.bills };
+  const creditCash = await creditApi.cashCollectedSince(day, opened.at);
+  const refunds = 0; // the app has no refund flow yet
+  const expected = float + cashSales + creditCash - refunds;
+  const closing = { day, counted, float, expected, cashSales, creditCash, refunds, diff: counted - expected, note, ...who(req), at: Date.now(), openedAt: opened?.at || null, openedBy: opened?.byName || opened?.by || null, total: sum.total, upi: sum.upi, cash: sum.cash, credit: sum.credit, bills: sum.bills };
   await col('closings').insertOne(closing);
   await col('settings').updateOne({ _id: 'cafe' }, { $set: { lastReport: day, lastFloat: float } });
   await broadcast();
@@ -375,7 +554,7 @@ app.post('/api/day/close', auth, wrap(async (req, res) => {
   res.json({
     ok: true, waSent, text: rep.text, link: `https://wa.me/${st.wa}?text=${encodeURIComponent(rep.text)}`,
     counted, openTables: rep.open,
-    ...(req.role === 'owner' ? { expected, diff: closing.diff, total: sum.total, upi: sum.upi, cash: sum.cash, bills: sum.bills } : {}),
+    ...(req.role === 'owner' ? { expected, diff: closing.diff, float, cashSales, creditCash, total: sum.total, upi: sum.upi, cash: sum.cash, credit: sum.credit, bills: sum.bills } : {}),
   });
 }));
 
@@ -392,7 +571,7 @@ app.post('/api/push/unsubscribe', auth, wrap(async (req, res) => {
   if (typeof req.body?.endpoint === 'string') await col('push_subs').deleteOne({ _id: req.body.endpoint });
   res.json({ ok: true });
 }));
-app.post('/api/push/test', auth, ownerOnly, wrap(async (req, res) => {
+app.post('/api/push/test', devOnly, auth, ownerOnly, wrap(async (req, res) => {
   if (!pushConfigured()) return bad(res, 'Notifications are not set up on the server');
   const n = await notifyOwners(col, { title: '🔔 Palleturi Cafe', body: 'Notifications are working on this phone.', url: '/#/', tag: 'test' });
   res.json({ ok: true, phones: n });
@@ -425,8 +604,11 @@ function requireOpen(customer = false) {
     bad(res, ds.status === 'closed' ? 'The cafe is closed for today.' + (req.role === 'owner' ? ' Reopen it to bill again.' : ' Ask the owner to reopen.') : 'Open the cafe first (Open cafe on the Tables screen).', 423);
   }, next);
 }
+// Cash part of a bill: the stored amount, or the whole total for old cash bills.
+const CASH_EXPR = { $ifNull: ['$cash', { $cond: [{ $eq: ['$method', 'UPI'] }, 0, '$total'] }] };
+const UPI_EXPR = { $ifNull: ['$upi', { $cond: [{ $eq: ['$method', 'UPI'] }, '$total', 0] }] };
 async function cashSince(day, at) {
-  const [a] = await col('sales').aggregate([{ $match: { day, method: 'Cash', at: { $gte: at } } }, { $group: { _id: null, cash: { $sum: '$total' } } }]).toArray();
+  const [a] = await col('sales').aggregate([{ $match: { day, at: { $gte: at } } }, { $group: { _id: null, cash: { $sum: CASH_EXPR } } }]).toArray();
   return a?.cash || 0;
 }
 const latestOpening = (day) => col('openings').find({ day }).sort({ at: -1 }).limit(1).next();
@@ -434,7 +616,8 @@ const latestClosing = (day) => col('closings').find({ day }).sort({ at: -1 }).li
 async function buildReport(day) {
   const [sales, open] = await Promise.all([col('sales').find({ day }).toArray(), col('tables').countDocuments()]);
   const r = summarize(sales);
-  const [low, closing, voids] = await Promise.all([stockApi.lowStockList(), latestClosing(day), col('voids').find({ day }).sort({ at: 1 }).toArray()]);
+  const [low, closing, voids, creditIn, outst] = await Promise.all([stockApi.lowStockList(), latestClosing(day), col('voids').find({ day }).sort({ at: 1 }).toArray(), creditApi.collectedBetween(day, day), creditApi.outstandingTotal()]);
+  r.creditIn = creditIn; r.outstanding = outst.amount;
   return { day, ...r, open, low, closing, voids, text: reportText(r, day, open, low, closing, voids) };
 }
 
@@ -442,6 +625,15 @@ app.get('/api/report', auth, ownerOnly, wrap(async (req, res) => {
   const day = /^\d{4}-\d{2}-\d{2}$/.test(req.query.day || '') ? req.query.day : await bizDay();
   const st = await getSettings();
   res.json({ ...(await buildReport(day)), wa: st.wa, waAuto: whatsappConfigured() });
+}));
+
+// Cash closing history (owner): one row per Close cafe.
+app.get('/api/closings', auth, ownerOnly, wrap(async (req, res) => {
+  const q = {};
+  const D = /^\d{4}-\d{2}-\d{2}$/;
+  if (D.test(req.query.from || '') && D.test(req.query.to || '')) q.day = { $gte: req.query.from, $lte: req.query.to };
+  const list = await col('closings').find(q).sort({ at: -1 }).limit(120).toArray();
+  res.json({ closings: list.map((c) => ({ day: c.day, at: c.at, float: c.float, cashSales: c.cashSales ?? null, creditCash: c.creditCash || 0, refunds: c.refunds || 0, expected: c.expected, counted: c.counted, diff: c.diff, note: c.note || '', by: c.byName || c.by, openedAt: c.openedAt, openedBy: c.openedBy, total: c.total, upi: c.upi, cash: c.cash, credit: c.credit || 0, bills: c.bills })) });
 }));
 
 app.post('/api/report/send', auth, ownerOnly, wrap(async (req, res) => {
@@ -455,6 +647,18 @@ app.post('/api/report/send', auth, ownerOnly, wrap(async (req, res) => {
 /* ---------------- owner: settings & menu ---------------- */
 app.put('/api/settings', auth, ownerOnly, wrap(async (req, res) => {
   const { key } = req.body || {};
+  if (key === 'staffCollectCredit') {
+    await col('settings').updateOne({ _id: 'cafe' }, { $set: { staffCollectCredit: Boolean(req.body.value) } });
+    await broadcast();
+    return res.json({ ok: true, value: Boolean(req.body.value) });
+  }
+  if (key === 'creditDueDays') {
+    const v = Number(req.body.value);
+    if (!(Number.isInteger(v) && v >= 1 && v <= 365)) return bad(res, 'Enter days between 1 and 365');
+    await col('settings').updateOne({ _id: 'cafe' }, { $set: { creditDueDays: v } });
+    await broadcast();
+    return res.json({ ok: true, value: v });
+  }
   let value = String(req.body?.value ?? '').trim();
   if (!['upi', 'wa', 'ownerPin', 'staffPin'].includes(key)) return bad(res, 'Unknown setting');
   if ((key === 'ownerPin' || key === 'staffPin') && !/^\d{4}$/.test(value)) return bad(res, 'PIN must be 4 digits');
@@ -463,6 +667,7 @@ app.put('/api/settings', auth, ownerOnly, wrap(async (req, res) => {
   const st = await getSettings();
   if (key === 'ownerPin' && value === st.staffPin) return bad(res, 'Owner and staff PINs must be different');
   if (key === 'staffPin' && value === st.ownerPin) return bad(res, 'Owner and staff PINs must be different');
+  if ((key === 'ownerPin' || key === 'staffPin') && (await col('operators').findOne({ pin: value, active: true }))) return bad(res, 'An operator already uses that PIN');
   await col('settings').updateOne({ _id: 'cafe' }, { $set: { [key]: value } });
   await broadcast();
   res.json({ ok: true, value });
@@ -501,12 +706,39 @@ app.post('/api/items', auth, ownerOnly, wrap(async (req, res) => {
   if (!name || !CATS.find((c) => c.id === cat) || !(price > 0 && price <= 100000)) return bad(res, 'Enter a name, category and price');
   const last = await col('items').find().sort({ sort: -1 }).limit(1).next();
   const newId = 'x' + Date.now().toString(36);
-  await col('items').insertOne({ _id: newId, name, te: '', cat, price, qr: cat !== 'cig', sort: (last?.sort ?? 0) + 1, ...stockDefaults(newId, cat) });
+  const doc = { _id: newId, name, te: '', cat, price, qr: cat !== 'cig', sort: (last?.sort ?? 0) + 1, ...stockDefaults(newId, cat) };
+  // Optional packet-based stock: purchase unit, packets bought, pieces per packet, price per packet, alert level.
+  const st = req.body?.stock;
+  let purchase = null;
+  if (st && typeof st === 'object' && st.track) {
+    doc.track = true;
+    doc.unit = String(st.unit || 'pcs').trim().slice(0, 20) || 'pcs';
+    doc.packName = String(st.packName || 'packet').trim().slice(0, 20);
+    const size = Math.round(Number(st.packSize || 0));
+    if (!(size >= 0 && size <= 1000)) return bad(res, 'Bad pieces per packet');
+    doc.packSize = size;
+    const low = Math.round(Number(st.lowAt ?? doc.lowAt));
+    if (!(low >= 0 && low <= 100000)) return bad(res, 'Bad low-stock alert');
+    doc.lowAt = low;
+    if (Number(st.packs) > 0 || Number(st.loose) > 0) {
+      purchase = stockApi.parsePurchase({ packs: st.packs, packSize: size, loose: st.loose, packPrice: st.packPrice, supplier: st.supplier }, doc);
+      if (purchase.error) return bad(res, purchase.error);
+    } else if (st.packPrice !== undefined && st.packPrice !== '' && st.packPrice !== null) {
+      const pp = Number(st.packPrice);
+      if (!(pp >= 0 && pp <= 1000000)) return bad(res, 'Bad price per packet');
+      doc.packPrice = pp; if (size) doc.cost = Math.round((pp / size) * 100) / 100;
+    }
+  }
+  await withTxn(async (s) => {
+    await col('items').insertOne(doc, { session: s });
+    if (purchase) await stockApi.receive(doc, purchase, who(req), s, 'Opening stock');
+  });
   await broadcast();
-  res.json({ ok: true });
+  res.json({ ok: true, id: newId });
 }));
 
-app.post('/api/demo/seed', auth, ownerOnly, wrap(async (req, res) => {
+// Development only (ENABLE_DEV_TOOLS=1): never available on the live cafe.
+app.post('/api/demo/seed', devOnly, auth, ownerOnly, wrap(async (req, res) => {
   const day = dayKey();
   const items = await getItems();
   const weights = { tea: 30, masala: 14, ginger: 12, coffee: 8, lemon: 4, blacktea: 3, blackcoffee: 2, green: 2, boost: 3, milk: 3, samosa: 10, biscuits: 8, rusk: 4, bun: 6, 'cd-small': 7, 'cd-big': 3, water: 4, cookie: 6, cig10: 10, cig15: 5, cig20: 6, cig25: 3 };
@@ -529,12 +761,48 @@ app.post('/api/demo/seed', auth, ownerOnly, wrap(async (req, res) => {
   res.json({ ok: true, count: sales.length });
 }));
 
-app.post('/api/reset', auth, ownerOnly, wrap(async (req, res) => {
+app.post('/api/reset', devOnly, auth, ownerOnly, wrap(async (req, res) => {
   await Promise.all([col('sales').deleteMany({}), col('tables').deleteMany({}), col('orders').deleteMany({}), col('order_log').deleteMany({}), col('closings').deleteMany({}), col('openings').deleteMany({}), col('voids').deleteMany({})]);
   await broadcast();
   res.json({ ok: true });
 }));
 
+
+/* ---------------- owner: operators (named staff logins) ---------------- */
+// Each operator has their own 4-digit PIN, so bills, credit and stock changes show who did them.
+// The shared staff PIN keeps working as "Staff".
+const opOut = (o) => ({ id: String(o._id), name: o.name, pin: o.pin, canCollectCredit: !!o.canCollectCredit, active: !!o.active, createdAt: o.createdAt });
+async function pinTaken(pin, exceptId) {
+  const st = await getSettings();
+  if (pin === st.ownerPin || pin === st.staffPin) return true;
+  return !!(await col('operators').findOne({ pin, active: true, ...(exceptId ? { _id: { $ne: exceptId } } : {}) }));
+}
+app.get('/api/operators', auth, ownerOnly, wrap(async (req, res) => {
+  res.json({ operators: (await col('operators').find().sort({ active: -1, name: 1 }).toArray()).map(opOut) });
+}));
+app.post('/api/operators', auth, ownerOnly, wrap(async (req, res) => {
+  const name = String(req.body?.name || '').replace(/\s+/g, ' ').trim().slice(0, 40), pin = String(req.body?.pin || '');
+  if (!name) return bad(res, 'Enter the operator’s name');
+  if (!/^\d{4}$/.test(pin)) return bad(res, 'PIN must be 4 digits');
+  if (await pinTaken(pin)) return bad(res, 'That PIN is already used. Pick another.');
+  await col('operators').insertOne({ name, pin, canCollectCredit: req.body?.canCollectCredit !== false, active: true, createdAt: new Date() });
+  res.json({ ok: true });
+}));
+app.put('/api/operators/:id', auth, ownerOnly, wrap(async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) return bad(res, 'Unknown operator', 404);
+  const id = new ObjectId(req.params.id), b = req.body || {}, set = {};
+  if (b.name !== undefined) { const n = String(b.name).replace(/\s+/g, ' ').trim().slice(0, 40); if (!n) return bad(res, 'Enter the name'); set.name = n; }
+  if (b.pin !== undefined) { const p = String(b.pin); if (!/^\d{4}$/.test(p)) return bad(res, 'PIN must be 4 digits'); if (await pinTaken(p, id)) return bad(res, 'That PIN is already used. Pick another.'); set.pin = p; }
+  if (b.canCollectCredit !== undefined) set.canCollectCredit = Boolean(b.canCollectCredit);
+  if (b.active !== undefined) {
+    set.active = Boolean(b.active);
+    if (set.active) { const cur = await col('operators').findOne({ _id: id }); if (cur && (await pinTaken(set.pin || cur.pin, id))) return bad(res, 'Its PIN is now used by someone else. Give it a new PIN first.'); }
+  }
+  const r = await col('operators').updateOne({ _id: id }, { $set: set });
+  if (!r.matchedCount) return bad(res, 'Unknown operator', 404);
+  if (set.active === false || set.pin) await col('sessions').deleteMany({ opId: id }); // log them out
+  res.json({ ok: true });
+}));
 
 /* ---------------- nightly WhatsApp report ---------------- */
 // force = called by the scheduled job (Vercel Cron), which already runs after closing.

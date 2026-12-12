@@ -23,6 +23,9 @@ const mins = ts => Math.max(0, Math.floor((Date.now() - ts) / 60000));
 const ago = ts => { const m = mins(ts); return m < 1 ? 'just now' : m < 60 ? m + ' min' : Math.floor(m / 60) + 'h ' + (m % 60) + 'm'; };
 const timeStr = d => d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' });
 const hourLabel = h => `${h % 12 || 12} ${h >= 12 ? 'PM' : 'AM'}`;
+// A fresh id for one payment / order, so a double tap or a retry is saved only once.
+const newKey = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 12)).replace(/[^\w-]/g, '');
+const whoName = x => x.byName || x.by || '';
 
 /* ---------------- icons (inline SVG, stroke = currentColor) ---------------- */
 const ICONS = {
@@ -49,6 +52,11 @@ const ICONS = {
   samosa: '<path d="M12 4 3.5 19h17L12 4z"/><path d="M8.5 15h7M10 11.5h4"/>',
   bottle: '<path d="M10 2.5h4V5l1.6 2.6V20a1.8 1.8 0 0 1-1.8 1.8h-3.6A1.8 1.8 0 0 1 8.4 20V7.6L10 5V2.5z"/><path d="M8.4 12h7.2M8.4 16h7.2"/>',
   cookie: '<circle cx="12" cy="12" r="8.5"/><circle cx="9" cy="9" r=".9" fill="currentColor"/><circle cx="14.5" cy="9.5" r=".9" fill="currentColor"/><circle cx="9.5" cy="14.5" r=".9" fill="currentColor"/><circle cx="15" cy="14.5" r=".9" fill="currentColor"/>',
+  book: '<path d="M5 4.5h11a2 2 0 0 1 2 2V20H7a2 2 0 0 1-2-2V4.5z"/><path d="M5 18a2 2 0 0 1 2-2h11"/><path d="M9 8.5h5"/>',
+  split: '<path d="M12 3v6"/><path d="M12 9 6 15v6M12 9l6 6v6"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/>',
+  printer: '<path d="M7 9V3.5h10V9"/><rect x="3.5" y="9" width="17" height="8" rx="2"/><path d="M7 14h10v6.5H7z"/>',
+  calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
   cig: '<rect x="2.5" y="13" width="15" height="4" rx="1"/><path d="M13.5 13v4"/><path d="M20.5 13v4M18.5 4.5c0 2 2 2 2 4M16.5 6.5c0 1.5 1 2 1 3"/>',
 };
 const CAT_ICON = { tea: 'cup', snacks: 'samosa', drinks: 'bottle', cookies: 'cookie', cig: 'cig' };
@@ -96,7 +104,7 @@ async function disablePush() {
 function pushCard() {
   const msg = {
     on: `<p class="sub">${ico('check', 16)} <b style="color:var(--green)">On.</b> This phone gets a notification for every staff order, QR order and paid bill, even when the app is closed.</p>
-         <div class="row"><button class="btn" data-act="push-test">Send a test</button><button class="btn ghost" data-act="push-off">Turn off</button></div>`,
+         <div class="row"><button class="btn ghost" data-act="push-off">Turn off</button></div>`,
     off: `<p class="sub">Get a notification on this phone for every order and paid bill, even when the app is closed.</p>
           <button class="btn gold" data-act="push-on">${ico('bell', 18)} Turn on order alerts</button>`,
     blocked: `<p class="sub">Notifications are blocked for this site. Allow them in the browser’s site settings (tap the lock icon next to the address), then reload.</p>`,
@@ -120,6 +128,8 @@ function pushBanner() {
 let STK = null, stockTab = 'items', stockFilter = 'all', stockQ = '', stkItem = null, stkMoves = null;
 const STATUS_LABEL = { ok: 'In stock', low: 'Low', out: 'Out', unset: 'Not counted', untracked: 'Not tracked' };
 const MOVE_LABEL = { in: 'Added', sale: 'Sold', count: 'Counted', remove: 'Removed' };
+// "39 pcs" → "1 packet + 19 pcs" when the item is bought in packets.
+const inPacks = i => i.packSize > 0 && i.stock > 0 ? `${Math.floor(i.stock / i.packSize)} ${esc(i.packName || 'pack')}${Math.floor(i.stock / i.packSize) === 1 ? '' : 's'}${i.stock % i.packSize ? ` + ${i.stock % i.packSize}` : ''}` : '';
 const fmtQty = (n, unit) => `${n} ${unit}`;
 const agoDays = ts => { if (!ts) return 'never'; const d = Math.floor((Date.now() - ts) / 86400000); return d <= 0 ? 'today' : d === 1 ? 'yesterday' : d + ' days ago'; };
 const whenStr = ts => { const d = new Date(ts); return dayKey(d) === dayKey() ? timeStr(d) : d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) + ', ' + timeStr(d); };
@@ -136,9 +146,13 @@ function viewStock() {
   const head = `
     <div class="page-head">
       <div><h1>Stock</h1><div class="sub">Packaged items: cigarettes, cool drinks, biscuits, cookies…</div></div>
-      <div class="seg">
-        <button data-act="stk-tab" data-tab="items" class="${stockTab === 'items' ? 'on' : ''}">Items</button>
-        <button data-act="stk-tab" data-tab="history" class="${stockTab === 'history' ? 'on' : ''}">History</button>
+      <div class="head-r">
+        <div class="seg">
+          <button data-act="stk-tab" data-tab="items" class="${stockTab === 'items' ? 'on' : ''}">Items</button>
+          <button data-act="stk-tab" data-tab="purchases" class="${stockTab === 'purchases' ? 'on' : ''}">Purchases</button>
+          <button data-act="stk-tab" data-tab="history" class="${stockTab === 'history' ? 'on' : ''}">Adjustments</button>
+        </div>
+        <button class="btn gold" data-act="add-item">${ico('plus', 16)} New product</button>
       </div>
     </div>
     <div class="kpis">
@@ -148,7 +162,15 @@ function viewStock() {
       <div class="kpi brand"><div class="ico">${ico('cash')}</div><div><div class="k">Stock value (buying price)</div><b>${value ? rs(Math.round(value)) : '—'}</b></div></div>
     </div>`;
   if (stockTab === 'history') {
-    return head + `<div class="panel">${STK.moves.length ? `<div class="moves">${STK.moves.map(moveRow).join('')}</div>` : `<p class="sub">No stock changes yet. Add your first delivery from the Items tab.</p>`}</div>`;
+    return head + `<div class="panel"><h2>Stock adjustment history</h2><p class="sub" style="margin-top:-6px">Every delivery, shelf count and removal: before, change, after, why and who. (Sales are in each item’s history.)</p>
+      ${STK.moves.length ? auditTable(STK.moves) : `<p class="sub">No stock changes yet. Add your first delivery from the Items tab.</p>`}</div>`;
+  }
+  if (stockTab === 'purchases') {
+    const spent = STK.purchases.reduce((a, m) => a + (m.bill || 0), 0);
+    return head + `<div class="panel"><h2>Purchase history</h2><p class="sub" style="margin-top:-6px">Last ${STK.purchases.length} deliveries${spent ? ` · ${rs(Math.round(spent))} spent` : ''}</p>
+      ${STK.purchases.length ? `<div class="tbl-wrap"><table class="list grid-tbl"><thead><tr><th>Date</th><th>Product</th><th>Bought</th><th class="r">Pieces</th><th class="r">Price / packet</th><th class="r">Total cost</th><th>Supplier</th><th>By</th></tr></thead><tbody>
+        ${STK.purchases.map(m => `<tr><td>${whenStr(m.at)}</td><td><b>${esc(m.name)}</b></td><td>${m.packs ? `${m.packs} × ${m.packSize}${m.loose ? ` + ${m.loose}` : ''}` : '—'}</td><td class="r">${m.qty}</td><td class="r">${m.packPrice != null ? rs(m.packPrice) : '—'}</td><td class="r">${m.bill != null ? rs(m.bill) : '—'}</td><td>${esc(m.supplier || '')}</td><td>${esc(whoName(m))}</td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="sub">No purchases yet.</p>'}</div>`;
   }
   return head + `
     ${n('unset') ? `<div class="alert-banner">${ico('box', 22)}<div class="txt"><b>${n('unset')} item${n('unset') === 1 ? '' : 's'} not counted yet</b><div class="sub">Count what’s on the shelf once (tap <b>Count</b>), or add the next delivery. Until then they always show as available.</div></div></div>` : ''}
@@ -163,57 +185,59 @@ function stockRows(list) {
   return list.map(i => `
     <div class="srow st-${i.status} cat-${esc(i.cat)}">
       <span class="ic">${ico(CAT_ICON[i.cat] || 'box', 20)}</span>
-      <button class="nm" data-act="stk-open" data-id="${i.id}"><b>${esc(i.name)}</b><span class="meta">${i.track ? `Last added ${agoDays(i.lastIn)}${i.cost ? ` · buys at ${rs(i.cost)}` : ''}` : 'Not tracked'}</span></button>
-      ${i.track ? `<div class="qty">${i.stock === null ? '<span class="sub">—</span>' : `<b>${i.stock}</b> <span>${esc(i.unit)}</span>`}</div><span class="chip">${STATUS_LABEL[i.status]}</span>` : '<div class="qty"></div><span></span>'}
+      <button class="nm" data-act="stk-open" data-id="${i.id}"><b>${esc(i.name)}</b><span class="meta">${i.track ? [
+        i.packSize ? `${cap(esc(i.packName || 'pack'))} of ${i.packSize}` : '',
+        i.packPrice != null ? `buys ${rs(i.packPrice)}/${esc(i.packName || 'pack')}` : i.cost ? `buys ${rs(i.cost)}/${esc(singular(i.unit))}` : '',
+        `sells ${rs(i.price)}/${esc(singular(i.unit))}`, `alert below ${i.lowAt}`, `added ${agoDays(i.lastIn)}`].filter(Boolean).join(' · ') : 'Not tracked'}</span></button>
+      ${i.track ? `<div class="qty">${i.stock === null ? '<span class="sub">—</span>' : `<b>${i.stock}</b> <span>${esc(i.unit)}</span>${inPacks(i) ? `<div class="meta">${inPacks(i)}</div>` : ''}`}</div><span class="chip">${STATUS_LABEL[i.status]}</span>` : '<div class="qty"></div><span></span>'}
       <div class="acts">${i.track
         ? `<button class="btn small gold" data-act="stk-in" data-id="${i.id}">${ico('plus', 16)} Add</button><button class="btn small ghost" data-act="stk-count" data-id="${i.id}">Count</button>`
         : `<button class="btn small ghost" data-act="stk-track" data-id="${i.id}" data-on="1">Start tracking</button>`}<button class="btn small ghost ico-btn" data-act="item-edit" data-id="${i.id}" aria-label="Edit or delete ${esc(i.name)}" title="Edit name, price or delete">${ico('edit', 16)}</button></div>
     </div>`).join('');
 }
-function moveRow(m) {
-  const sign = m.qty > 0 ? '+' : '';
-  const detail = m.type === 'in' ? [m.supplier && `from ${esc(m.supplier)}`, m.bill ? `bill ${rs(m.bill)}` : ''].filter(Boolean).join(' · ')
-    : m.type === 'count' ? (m.expected === null ? 'first count' : m.qty === 0 ? 'matched' : m.qty < 0 ? `${-m.qty} missing (expected ${m.expected})` : `${m.qty} extra (expected ${m.expected})`)
-    : m.type === 'remove' ? esc(m.reason || '') : m.type === 'sale' ? 'paid bill' : '';
-  return `<div class="mrow mv-${m.type}${m.type === 'count' && m.qty < 0 ? ' miss' : ''}">
-    <span class="mt">${MOVE_LABEL[m.type] || m.type}</span>
-    <div class="mn"><b>${esc(m.name)}</b><span class="meta">${whenStr(m.at)}${detail ? ' · ' + detail : ''}${m.by ? ' · ' + m.by : ''}</span></div>
-    <span class="mq">${m.type === 'count' && m.expected === null ? m.qty : sign + m.qty}</span>
-    <span class="ma">→ ${m.after}</span>
-  </div>`;
+function auditTable(moves) {
+  return `<div class="tbl-wrap"><table class="list grid-tbl audit"><thead><tr><th>Date & time</th><th>Product</th><th>Type</th><th class="r">Before</th><th class="r">Change</th><th class="r">After</th><th>Reason</th><th>By</th></tr></thead><tbody>
+    ${moves.map(m => `<tr class="mv-${m.type}"><td>${whenStr(m.at)}</td><td><b>${esc(m.name)}</b></td><td><span class="mt">${MOVE_LABEL[m.type] || m.type}</span></td><td class="r">${m.before ?? '—'}</td><td class="r ${m.qty < 0 ? 'neg' : 'pos'}">${m.qty > 0 ? '+' : ''}${m.qty}</td><td class="r"><b>${m.after}</b></td><td>${esc(m.reason || (m.type === 'in' ? 'Purchase' : m.type === 'sale' ? 'Sold' : ''))}${m.type === 'count' && m.before != null && m.qty ? ` <span class="sub">(${m.qty < 0 ? -m.qty + ' missing' : m.qty + ' extra'})</span>` : ''}</td><td>${esc(whoName(m))}</td></tr>`).join('')}
+  </tbody></table></div>`;
 }
 
 /* pop-ups */
 function stkFind(id) { return STK && STK.items.find(i => i.id === id); }
 function openStockIn(id) {
   const it = stkFind(id); if (!it) return;
-  const pack = it.packSize > 0;
+  const pn = esc(it.packName || 'packet');
   $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left" role="dialog" aria-label="Add stock">
     <h1>Add stock</h1><div class="sub" style="margin-bottom:16px">${esc(it.name)} · now ${it.stock === null ? 'not counted' : fmtQty(it.stock, esc(it.unit))}</div>
     <div class="grid2">
-      ${pack ? `<div class="field"><label for="stk-packs">${esc(cap(it.packName || 'pack'))}s (${it.packSize} each)</label><input id="stk-packs" inputmode="numeric" placeholder="0"></div>` : ''}
-      <div class="field"><label for="stk-loose">${pack ? 'Loose ' : ''}${esc(it.unit)}</label><input id="stk-loose" inputmode="numeric" placeholder="0"></div>
+      <div class="field"><label for="stk-packs">${cap(pn)}s purchased</label><input id="stk-packs" inputmode="numeric" placeholder="0"></div>
+      <div class="field"><label for="stk-size">${esc(it.unit)} per ${pn}</label><input id="stk-size" inputmode="numeric" value="${it.packSize || ''}" placeholder="e.g. 20"></div>
+      <div class="field"><label for="stk-loose">Loose ${esc(it.unit)} (optional)</label><input id="stk-loose" inputmode="numeric" placeholder="0"></div>
+      <div class="field"><label for="stk-pprice">Price per ${pn} (₹, optional)</label><input id="stk-pprice" inputmode="decimal" value="${it.packPrice ?? ''}" placeholder="e.g. 80"></div>
     </div>
     <div class="change ok" id="stk-total"><span>Adding</span><b>0 ${esc(it.unit)}</b></div>
     <div class="grid2">
-      <div class="field"><label for="stk-bill">Amount paid (optional)</label><input id="stk-bill" inputmode="decimal" placeholder="₹ total for this delivery"></div>
+      <div class="field"><label for="stk-bill">Total paid (₹, optional)</label><input id="stk-bill" inputmode="decimal" placeholder="filled from price × packets"></div>
       <div class="field"><label for="stk-supplier">Supplier (optional)</label><input id="stk-supplier" placeholder="e.g. Ravi Agencies" maxlength="60"></div>
     </div>
-    <p class="sub" id="stk-costline" style="margin:-4px 0 14px">${it.cost ? `Last buying price: ${rs(it.cost)} per ${esc(singular(it.unit))}` : 'Add the amount paid to see profit in the daily report.'}</p>
+    <p class="sub" id="stk-costline" style="margin:-4px 0 14px">${it.cost ? `Last buying price: ${rs(it.cost)} per ${esc(singular(it.unit))}` : 'Add the price to see profit in the daily report.'}</p>
     <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="stk-save" data-act="stk-in-save" data-id="${id}" disabled>Add to stock</button></div>
   </div></div>`;
-  ($('#stk-packs') || $('#stk-loose')).focus();
+  $('#stk-packs').focus();
 }
 const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
 const singular = u => u.replace(/s$/, '');
 const numIn = id => parseInt(($('#' + id)?.value || '').replace(/\D/g, ''), 10) || 0;
 function stockInTotal() {
   const it = stkFind($('#stk-save')?.dataset.id); if (!it) return 0;
-  const total = numIn('stk-packs') * (it.packSize || 0) + numIn('stk-loose');
+  const packs = numIn('stk-packs'), size = numIn('stk-size'), loose = numIn('stk-loose');
+  const total = packs * size + loose;
   const after = (it.stock || 0) + total;
-  $('#stk-total').innerHTML = `<span>Adding</span><b>${total} ${esc(it.unit)}${total ? ` <small class="sub">→ ${after} in stock</small>` : ''}</b>`;
-  $('#stk-save').disabled = !total;
-  const bill = parseFloat($('#stk-bill')?.value || '');
+  $('#stk-total').innerHTML = `<span>${packs ? `${packs} × ${size}${loose ? ` + ${loose}` : ''}` : 'Adding'}</span><b>${total} ${esc(it.unit)}${total ? ` <small class="sub">→ ${after} in stock</small>` : ''}</b>`;
+  $('#stk-save').disabled = !total || (packs > 0 && !size);
+  const pp = parseFloat($('#stk-pprice')?.value || '');
+  const billBox = $('#stk-bill');
+  if (pp > 0 && size && !billBox.dataset.typed) billBox.value = Math.round((packs * pp + (loose * pp) / size) * 100) / 100 || '';
+  const bill = parseFloat(billBox.value || '');
   if (total && bill > 0) $('#stk-costline').textContent = `Buying price: ${rs(Math.round(bill / total * 100) / 100)} per ${singular(it.unit)} · sells at ${rs(it.price)}`;
   return total;
 }
@@ -226,6 +250,7 @@ function openCount(id) {
       <div class="field"><label for="stk-actual">Actually on shelf</label><input id="stk-actual" inputmode="numeric" placeholder="0"></div>
     </div>
     <div class="change" id="stk-diff"><span>Difference</span><b>—</b></div>
+    <div class="field"><label for="stk-why">Reason / note (optional)</label><input id="stk-why" maxlength="120" placeholder="e.g. weekly count, found extra box"></div>
     <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="stk-save" data-act="stk-count-save" data-id="${id}" disabled>Save count</button></div>
   </div></div>`;
   $('#stk-actual').focus();
@@ -263,12 +288,13 @@ function renderStockItem() {
       <div class="field"><label for="ss-unit">Unit</label><input id="ss-unit" data-dirty="stk" data-stkset="unit" value="${esc(it.unit)}" maxlength="20"></div>
       <div class="field"><label for="ss-pack">Pack name</label><input id="ss-pack" data-dirty="stk" data-stkset="packName" value="${esc(it.packName)}" placeholder="crate, box…" maxlength="20"></div>
       <div class="field"><label for="ss-size">${esc(it.unit)} per pack</label><input id="ss-size" data-dirty="stk" data-stkset="packSize" inputmode="numeric" value="${it.packSize || ''}" placeholder="0 = no packs"></div>
+      <div class="field"><label for="ss-pprice">Buying price per pack (₹)</label><input id="ss-pprice" data-dirty="stk" data-stkset="packPrice" inputmode="decimal" value="${it.packPrice ?? ''}" placeholder="per packet"></div>
       <div class="field"><label for="ss-cost">Buying price per ${esc(singular(it.unit))} (₹)</label><input id="ss-cost" data-dirty="stk" data-stkset="cost" inputmode="decimal" value="${it.cost ?? ''}" placeholder="for profit"></div>
       <div class="field"><label>Tracking</label><button class="btn ghost" data-act="stk-track" data-id="${it.id}" data-on="0">Stop tracking</button></div>
     </div>
     <div class="save-bar"><button class="btn ghost" data-act="item-edit" data-id="${it.id}">Edit name / price</button><span class="sub" id="save-stk-note">All changes saved</span><button class="btn gold" id="save-stk" data-act="save-stk" disabled>Save</button></div>
     <h2 style="margin-top:8px">Recent changes</h2>
-    ${stkMoves === null ? '<p class="sub">Loading…</p>' : stkMoves.length ? `<div class="moves">${stkMoves.map(moveRow).join('')}</div>` : '<p class="sub">No changes yet.</p>'}
+    ${stkMoves === null ? '<p class="sub">Loading…</p>' : stkMoves.length ? auditTable(stkMoves) : '<p class="sub">No changes yet.</p>'}
     <button class="btn ghost block" data-act="close-modal" style="margin-top:16px">Close</button>
   </div></div>`;
 }
@@ -277,7 +303,8 @@ function openRemove(id) {
   $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left" role="dialog" aria-label="Remove stock">
     <h1>Remove stock</h1><div class="sub" style="margin-bottom:16px">${esc(it.name)} · damaged, expired or used by staff</div>
     <div class="field"><label for="stk-rm">How many ${esc(it.unit)}</label><input id="stk-rm" inputmode="numeric" placeholder="0"></div>
-    <div class="field"><label>Reason</label><div class="cats" id="stk-reason">${['damaged', 'expired', 'own use', 'other'].map((r, i) => `<button data-act="stk-reason" data-r="${r}" class="${i === 0 ? 'on' : ''}">${cap(r)}</button>`).join('')}</div></div>
+    <div class="field"><label>Reason</label><div class="cats wrap" id="stk-reason">${['damaged', 'expired', 'own use', 'other'].map((r, i) => `<button data-act="stk-reason" data-r="${r}" class="${i === 0 ? 'on' : ''}">${cap(r)}</button>`).join('')}</div></div>
+    <div class="field"><input id="stk-rmnote" maxlength="120" placeholder="Details (optional)"></div>
     <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" data-act="stk-remove-save" data-id="${id}">Remove</button></div>
   </div></div>`;
   $('#stk-rm').focus();
@@ -362,9 +389,16 @@ function openCloseDay() {
     ${S.pending.length ? `<div class="warn">${ico('bell', 18)}<div><b>${S.pending.length} QR order${S.pending.length === 1 ? '' : 's'} not accepted</b></div></div>` : ''}
     ${owner ? `<div class="close-sum">
         <div><span>Sales today</span><b>${rs(S.today.total)}</b></div>
-        <div><span>UPI</span><b>${rs(S.today.upi)}</b></div>
-        <div><span>Cash sales</span><b>${rs(S.today.cash)}</b></div>
+        <div><span>UPI (not in drawer)</span><b>${rs(S.today.upi + (S.today.creditInUpi || 0))}</b></div>
+        <div><span>On credit</span><b>${rs(S.today.credit || 0)}</b></div>
         <div><span>Bills</span><b>${S.today.bills}</b></div>
+      </div>
+      <div class="cash-calc">
+        <div><span>Opening cash</span><b id="cc-float">${rs(closeFloat())}</b></div>
+        <div><span>+ Cash sales</span><b>${rs(S.today.cashSalesSinceOpen ?? S.today.cash)}</b></div>
+        <div><span>+ Cash collected against credit</span><b>${rs(S.today.creditCashSinceOpen || 0)}</b></div>
+        <div><span>− Cash refunds</span><b>${rs(0)}</b></div>
+        <div class="tot"><span>Expected cash in drawer</span><b id="cc-exp">${rs(closeExpected())}</b></div>
       </div>` : ''}
     ${o ? `<div class="kv">${ico('sun', 16)}<span>${o.reopen ? 'Cash at reopen' : 'Morning cash'}</span><b>${rs(o.float)}</b><small>opened ${timeStr(new Date(o.at))}</small></div>`
       : `<div class="field"><label for="cl-float">Cash in the drawer this morning <small>(cafe wasn’t opened in the app today)</small></label>
@@ -385,6 +419,7 @@ function closeDiff() {
   $('#cl-go').disabled = raw === '';
   const box = $('#cl-diff'); if (!box) return;
   const expected = closeExpected();
+  if ($('#cc-float')) { $('#cc-float').textContent = rs(closeFloat()); $('#cc-exp').textContent = rs(expected); }
   if (raw === '') { box.className = 'change'; box.innerHTML = `<span>Expected in drawer</span><b>${rs(expected)}</b>`; return; }
   const d = parseInt(raw, 10) - expected;
   box.className = 'change ' + (d < 0 ? 'short' : 'ok');
@@ -406,6 +441,7 @@ async function closeDayGo() {
     <h1>Cafe closed for today</h1>
     ${r.total !== undefined ? `<div class="big">${rs(r.total)}</div>
       <div class="close-sum c3"><div><span>Cash counted</span><b>${rs(r.counted)}</b></div><div><span>UPI</span><b>${rs(r.upi)}</b></div><div><span>Bills</span><b>${r.bills}</b></div></div>
+      <div class="cash-calc"><div><span>Opening ${rs(r.float)} + cash sales ${rs(r.cashSales)}${r.creditCash ? ` + credit cash ${rs(r.creditCash)}` : ''}</span><b>${rs(r.expected)}</b></div></div>
       <div class="change ${d < 0 ? 'short' : 'ok'}"><span>Expected ${rs(r.expected)}</span><b>${diffText(d)}</b></div>`
     : `<p class="sub" style="margin:8px 0 16px">Cash recorded: <b style="color:var(--text)">${rs(r.counted)}</b></p>`}
     ${r.openTables ? `<p class="sub" style="color:var(--gold)">${r.openTables} table(s) were still open.</p>` : ''}
@@ -459,7 +495,7 @@ async function api(path, { method = 'GET', body } = {}) {
   } catch (e) { throw new Error('No connection. Check the internet.'); }
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && token && path !== '/api/login') { logout(true); throw new Error(j.error || 'Please log in again'); }
-  if (!r.ok) throw new Error(j.error || 'Something went wrong');
+  if (!r.ok) { const err = new Error(j.error || 'Something went wrong'); err.status = r.status; err.data = j; throw err; }
   return j;
 }
 
@@ -475,6 +511,7 @@ async function refresh() {
     if (fresh.length) { beep(); fresh.forEach(o => toast(`New order from ${tname(o.table)}`)); }
     if (parts()[0] === 'report' && role === 'owner') await loadReport();
     if (parts()[0] === 'stock' && role === 'owner') await loadStock();
+    if (parts()[0] === 'credit') await loadCredit();
     // Don't redraw over a modal or over edits that are not saved yet.
     if (!$('#modal').innerHTML && !document.querySelector('button[id^="save-"]:not(:disabled)')) render();
   } catch (e) { if (token) toast(e.message); }
@@ -510,29 +547,32 @@ function parts() { return (location.hash.slice(1) || '/').split('/').filter(Bool
 window.addEventListener('hashchange', () => {
   window.scrollTo(0, 0); posQ = '';
   if (parts()[0] === 'stock' && role === 'owner') loadStock().then(render);
+  if (parts()[0] === 'credit' && token) { CR = null; loadCredit().then(render); }
   if (parts()[0] === 'report' && role === 'owner') { R = null; reloadReport(); return; }
   render();
 });
 
 function render() {
   const p = parts();
-  if (p[0] === 'menu') return renderMenu(p[1]);
+  if (p[0] === 'menu') return p[2] === 'order' ? renderOrderDone(p[1], p[3]) : renderMenu(p[1]);
   if (!token) return renderLogin();
   if (!S) { $('#app').innerHTML = `<div class="login"><div class="sub">Loading…</div></div>`; return; }
   if (p[0] === 'table') return shell(viewTable(p[1]), 'tables');
   if (p[0] === 'report' && role === 'owner') return shell(viewReport(), 'report');
   if (p[0] === 'stock' && role === 'owner') return shell(viewStock(), 'stock');
+  if (p[0] === 'credit') return shell(viewCredit(), 'credit');
   if (p[0] === 'qr' && role === 'owner') return shell(viewQR(), 'qr', true);
   if (p[0] === 'settings' && role === 'owner') return shell(viewSettings(), 'settings');
   return shell(viewTables(), 'tables');
 }
 
-const NAV = [['', 'tables', 'Tables', 'grid'], ['stock', 'stock', 'Stock', 'box'], ['report', 'report', 'Report', 'chart'], ['qr', 'qr', 'QR codes', 'qr'], ['settings', 'settings', 'Settings', 'sliders']];
+const NAV = [['', 'tables', 'Tables', 'grid'], ['credit', 'credit', 'Credit', 'book'], ['stock', 'stock', 'Stock', 'box'], ['report', 'report', 'Report', 'chart'], ['qr', 'qr', 'QR codes', 'qr'], ['settings', 'settings', 'Settings', 'sliders']];
+const STAFF_NAV = ['tables', 'credit'];
 function shell(html, active, qr) {
   const n = S.pending.length;
   const act = document.activeElement, focusId = act && act.id, caret = act && act.selectionStart;
   const y = window.scrollY;
-  const nav = NAV.filter(([, id]) => id === 'tables' || role === 'owner');
+  const nav = NAV.filter(([, id]) => STAFF_NAV.includes(id) || role === 'owner');
   $('#app').innerHTML = `
     <div class="app">
       <header class="mtop"><img src="assets/logo.png" alt="Palleturi Cafe"><span class="clock">${timeStr(new Date())}</span></header>
@@ -541,7 +581,7 @@ function shell(html, active, qr) {
         <nav>${nav.map(([h, id, label, ic]) => `<a href="#/${h}" class="${active === id ? 'on' : ''}" ${active === id ? 'aria-current="page"' : ''}>${ico(ic, 22)}<span>${label}</span>${id === 'tables' && n ? `<span class="badge">${n}</span>` : ''}</a>`).join('')}</nav>
         <div class="rail-foot">
           <span class="clock">${timeStr(new Date())}</span>
-          <span class="who">${role === 'owner' ? 'Owner' : 'Staff'}</span>
+          <span class="who">${esc(S.me?.name || (role === 'owner' ? 'Owner' : 'Staff'))}</span>
           <button data-act="logout" title="Lock the counter">${ico('lock', 20)}<span>Lock</span></button>
         </div>
       </aside>
@@ -616,7 +656,8 @@ function viewTables() {
       <div class="order-card">
         <div class="t">${+o.table === 0 ? 'P' : 'T' + o.table}</div>
         <div class="lines">${Object.entries(o.lines).map(([id, q]) => `<b>${q} ×</b> ${esc(item(id)?.name || id)}`).join(' · ')}
-          <div class="when">${tname(o.table)} · <span data-since="${o.at}">${ago(o.at)}</span> ago</div></div>
+          ${o.note ? `<div class="onote">“${esc(o.note)}”</div>` : ''}
+          <div class="when">${o.no ? `#${o.no} · ` : ''}${tname(o.table)} · <span data-since="${o.at}">${ago(o.at)}</span> ago</div></div>
         <button class="btn small ghost" data-act="reject" data-oid="${o.id}">Reject</button>
         <button class="btn small gold" data-act="accept" data-oid="${o.id}">Accept</button>
       </div>`).join('')}</div>` : '';
@@ -677,9 +718,13 @@ function viewTable(t) {
   const billLines = Object.entries(lines).filter(([, q]) => q > 0);
   const pendHere = S.pending.filter(o => +o.table === t);
   const catCount = c => S.items.filter(i => i.cat === c.id).reduce((a, i) => a + (lines[i.id] || 0), 0);
+  const dis = total ? '' : 'disabled';
   const payBtns = `
-    <button class="paybtn upi" data-act="pay-open" data-m="UPI" data-t="${t}" ${total ? '' : 'disabled'}>${ico('qr', 20)} UPI</button>
-    <button class="paybtn cash" data-act="pay-open" data-m="Cash" data-t="${t}" ${total ? '' : 'disabled'}>${ico('cash', 20)} Cash</button>`;
+    <button class="paybtn upi" data-act="pay-open" data-m="UPI" data-t="${t}" ${dis}>${ico('qr', 20)} UPI</button>
+    <button class="paybtn cash" data-act="pay-open" data-m="Cash" data-t="${t}" ${dis}>${ico('cash', 20)} Cash</button>`;
+  const morePay = `
+    <button class="paybtn split" data-act="pay-open" data-m="Split" data-t="${t}" ${dis}>${ico('split', 20)} Split</button>
+    <button class="paybtn credit" data-act="pay-open" data-m="Credit" data-t="${t}" ${dis}>${ico('book', 20)} Credit</button>`;
   return `
     ${dayLock()}
     <div class="pos ${S.dayStatus !== 'open' ? 'locked' : ''}">
@@ -691,7 +736,7 @@ function viewTable(t) {
           <label class="search">${ico('search', 18)}<input id="search" type="search" placeholder="Search items…" value="${esc(posQ)}" autocomplete="off" aria-label="Search items"></label>
         </div>
         ${pendHere.map(o => `<div class="qr-banner">${ico('bell', 20)}
-          <div class="lines"><b>QR order:</b> ${Object.entries(o.lines).map(([id, q]) => `${q} × ${esc(item(id)?.name || id)}`).join(', ')}</div>
+          <div class="lines"><b>QR order${o.no ? ' #' + o.no : ''}:</b> ${Object.entries(o.lines).map(([id, q]) => `${q} × ${esc(item(id)?.name || id)}`).join(', ')}${o.note ? ` <span class="onote">“${esc(o.note)}”</span>` : ''}</div>
           <button class="btn small ghost" data-act="reject" data-oid="${o.id}">Reject</button>
           <button class="btn small gold" data-act="accept" data-oid="${o.id}">Accept</button></div>`).join('')}
         <div class="cats">${S.cats.map(c => { const n = catCount(c); return `<button data-act="cat" data-cat="${c.id}" class="cat-${c.id} ${!posQ && posCat === c.id ? 'on' : ''}"><span class="dot"></span>${c.name}${n ? `<span class="cnt">${n}</span>` : ''}</button>`; }).join('')}</div>
@@ -714,10 +759,10 @@ function viewTable(t) {
           <div class="r-total"><span>Total</span><b>${rs(total)}</b></div>
         </div>
         <div class="r-send">${unsent ? `<button class="sendbtn" data-act="send" data-t="${t}">${ico('send', 19)} Send order · ${unsent} new item${unsent === 1 ? '' : 's'}</button>` : count ? `<div class="sent-ok">${ico('check', 16)} All items sent to the owner</div>` : ''}</div>
-        <div class="r-pay">${payBtns}</div>
+        <div class="r-pay">${payBtns}${morePay}</div>
       </aside>
     </div>
-    <div class="mbar"><div class="sum">${count} item${count === 1 ? '' : 's'}<b>${rs(total)}</b></div>${unsent ? `<button class="paybtn cash" data-act="send" data-t="${t}">${ico('send', 18)} Send ${unsent} new</button>` : payBtns}</div>`;
+    <div class="mbar"><div class="sum">${count} item${count === 1 ? '' : 's'}<b>${rs(total)}</b></div>${unsent ? `<button class="paybtn cash" data-act="send" data-t="${t}">${ico('send', 18)} Send ${unsent} new</button>` : `${payBtns}<button class="paybtn more" data-act="pay-open" data-m="Split" data-t="${t}" ${dis} aria-label="Split or credit">${ico('split', 18)}</button>`}</div>`;
 }
 let bumpId = null, bumpTimer = null;
 function addLine(t, id, d) {
@@ -730,59 +775,143 @@ function addLine(t, id, d) {
   if (!tb.lines[id]) delete tb.lines[id];
   if (!Object.keys(tb.lines).length) delete S.tables[t];
   render();
-  op(() => api(`/api/tables/${t}/lines`, { method: 'POST', body: { id, d } }));
+  op(() => api(`/api/tables/${t}/lines`, { method: 'POST', body: { id, d } }).catch(e => {
+    // Not enough stock: staff are stopped; the owner may sell anyway (stock not entered yet).
+    if (e.data?.canForce && confirm(`${e.message}.\n\nAdd it anyway? (Stock will go below zero until you add the delivery.)`)) return api(`/api/tables/${t}/lines`, { method: 'POST', body: { id, d, force: true } });
+    throw e;
+  }));
 }
-let payTotal = 0;
+/* ---------------- settle a bill: Cash, UPI, Split (cash + UPI) or Credit ---------------- */
+// PAY holds the open payment sheet: table, total shown, method, and the key that makes the save happen once.
+let PAY = null, payBusy = false, custTimer = null;
+const PAY_TABS = [['Cash', 'cash', 'Cash'], ['UPI', 'qr', 'UPI'], ['Split', 'split', 'Split'], ['Credit', 'book', 'Credit']];
+const numVal = id => { const v = ($('#' + id)?.value || '').replace(/\D/g, ''); return v === '' ? 0 : parseInt(v, 10); };
 function openPay(t, method) {
   const tb = S.tables[t]; const total = tb ? linesTotal(tb.lines) : 0;
   if (!total) return toast('Bill is empty');
-  payTotal = total;
-  const head = `<div class="sub">${tname(t)} · ${linesCount(tb.lines)} item${linesCount(tb.lines) === 1 ? '' : 's'}</div><div class="big">${rs(total)}</div>`;
-  if (method === 'UPI') {
+  PAY = { t, total, method, key: newKey(), count: linesCount(tb.lines), cust: null, matches: [] };
+  renderPay();
+}
+function renderPay() {
+  const P = PAY, total = P.total;
+  const head = `<div class="sub">${tname(P.t)} · ${P.count} item${P.count === 1 ? '' : 's'}</div><div class="big">${rs(total)}</div>
+    <div class="paytabs" role="tablist">${PAY_TABS.map(([m, ic, n]) => `<button role="tab" aria-selected="${P.method === m}" class="${P.method === m ? 'on' : ''}" data-act="pay-tab" data-m="${m}">${ico(ic, 17)} ${n}</button>`).join('')}</div>`;
+  let body = '';
+  if (P.method === 'UPI') {
     const upi = S.settings.upi;
-    $('#modal').innerHTML = `
-      <div class="overlay" data-act="close-modal"><div class="sheet" role="dialog" aria-label="UPI payment">
-        <h1>UPI payment</h1>${head}
-        ${upi ? `<div class="qrbox" data-qr-text="${esc(upiUrl(total))}" data-size="210"></div>
-          <div class="sub" style="margin-bottom:18px">Customer scans with any UPI app · amount is filled in</div>`
-        : `<p class="sub" style="margin-bottom:18px">${role === 'owner' ? 'Add the cafe’s UPI ID in Settings' : 'Ask the owner to add the UPI ID'} to show a payment QR here.</p>`}
-        <div class="row">
-          <button class="btn ghost" data-act="close-modal">Cancel</button>
-          <button class="btn green" data-act="pay" data-t="${t}" data-m="UPI">Payment received</button>
-        </div>
-      </div></div>`;
-    drawQRs($('#modal'));
-    return;
-  }
-  const quick = [50, 100, 200, 500, 1000, 2000].filter(v => v > total).slice(0, 3);
-  $('#modal').innerHTML = `
-    <div class="overlay" data-act="close-modal"><div class="sheet" role="dialog" aria-label="Cash payment">
-      <h1>Cash payment</h1>${head}
-      <label class="sub" for="cash" style="display:block;text-align:left">Cash received</label>
+    body = `${upi ? `<div class="qrbox" data-qr-text="${esc(upiUrl(total))}" data-size="210"></div>
+        <div class="sub" style="margin-bottom:18px">Customer scans with any UPI app · amount is filled in</div>`
+      : `<p class="sub" style="margin-bottom:18px">${role === 'owner' ? 'Add the cafe’s UPI ID in Settings' : 'Ask the owner to add the UPI ID'} to show a payment QR here.</p>`}
+      <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn green" id="pay-go" data-act="pay-go">Payment received</button></div>`;
+  } else if (P.method === 'Cash') {
+    const quick = [50, 100, 200, 500, 1000, 2000].filter(v => v > total).slice(0, 3);
+    body = `<label class="sub" for="cash" style="display:block;text-align:left">Cash received</label>
       <div class="cash-in"><span>₹</span><input id="cash" inputmode="numeric" value="${total}" autocomplete="off"></div>
-      <div class="quick">
-        <button data-act="cash-quick" data-v="${total}">Exact</button>
-        ${quick.map(v => `<button data-act="cash-quick" data-v="${v}">₹${v}</button>`).join('')}
-      </div>
+      <div class="quick"><button data-act="cash-quick" data-v="${total}">Exact</button>${quick.map(v => `<button data-act="cash-quick" data-v="${v}">₹${v}</button>`).join('')}</div>
       <div class="change ok" id="change"><span>Change to return</span><b>${rs(0)}</b></div>
-      <div class="row">
-        <button class="btn ghost" data-act="close-modal">Cancel</button>
-        <button class="btn gold" id="cash-done" data-act="pay" data-t="${t}" data-m="Cash">Done · settle bill</button>
+      <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="pay-go" data-act="pay-go">Done · settle bill</button></div>`;
+  } else if (P.method === 'Split') {
+    body = `<p class="sub" style="text-align:left;margin:0 0 10px">Part in cash, part by UPI. Type one amount; the other fills in.</p>
+      <div class="grid2">
+        <div class="field"><label for="sp-cash">${ico('cash', 15)} Cash ₹</label><input id="sp-cash" class="amt-in" inputmode="numeric" placeholder="0" autocomplete="off"></div>
+        <div class="field"><label for="sp-upi">${ico('qr', 15)} UPI ₹</label><input id="sp-upi" class="amt-in" inputmode="numeric" placeholder="0" autocomplete="off"></div>
       </div>
-    </div></div>`;
-  const inp = $('#cash'); inp.focus(); inp.select();
+      <div id="sp-qr"></div>
+      <div class="change" id="sp-check"><span>Cash + UPI</span><b>${rs(0)} of ${rs(total)}</b></div>
+      <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="pay-go" data-act="pay-go" disabled>Both received · settle</button></div>`;
+  } else {
+    const c = P.cust;
+    body = `<p class="sub" style="text-align:left;margin:0 0 10px">The customer pays later. It is kept under <b style="color:var(--text)">Credit</b> until paid.</p>
+      ${c ? `<div class="cust-pick">${ico('user', 20)}<div><b>${esc(c.name)}</b>${c.mobile ? ` · ${esc(c.mobile)}` : ''}<div class="sub">${c.balance ? `Already owes ${rs(c.balance)} (${c.open} bill${c.open === 1 ? '' : 's'})` : 'No pending credit'}</div></div><button class="btn ghost small" data-act="cust-clear">Change</button></div>`
+      : `<div class="grid2">
+          <div class="field"><label for="cr-mobile">Mobile (optional)</label><input id="cr-mobile" inputmode="tel" maxlength="14" placeholder="10-digit number" autocomplete="off"></div>
+          <div class="field"><label for="cr-name">Customer name</label><input id="cr-name" maxlength="60" placeholder="Name" autocomplete="off"></div>
+        </div>
+        <div id="cr-matches" class="cust-matches"></div>`}
+      <details class="paynow" ${P.paidNow ? 'open' : ''}><summary>Customer is paying part of it now</summary>
+        <div class="grid2">
+          <div class="field"><label for="cr-cash">Cash now ₹</label><input id="cr-cash" class="amt-in" inputmode="numeric" placeholder="0" autocomplete="off"></div>
+          <div class="field"><label for="cr-upi">UPI now ₹</label><input id="cr-upi" class="amt-in" inputmode="numeric" placeholder="0" autocomplete="off"></div>
+        </div></details>
+      <div class="change short" id="cr-check"><span>On credit</span><b>${rs(total)}</b></div>
+      <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="pay-go" data-act="pay-go" ${c ? '' : 'disabled'}>${ico('book', 17)} Save as credit</button></div>`;
+  }
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet" role="dialog" aria-label="${P.method} payment"><h1>Settle bill</h1>${head}${body}</div></div>`;
+  if (P.method === 'UPI') drawQRs($('#modal'));
+  if (P.method === 'Cash') { const inp = $('#cash'); inp.focus(); inp.select(); }
+  if (P.method === 'Split') $('#sp-cash').focus();
+  if (P.method === 'Credit') { if (!P.cust) $('#cr-mobile').focus(); creditCheck(); }
 }
 function updateChange() {
-  const got = parseInt(($('#cash')?.value || '').replace(/\D/g, ''), 10) || 0;
-  const diff = got - payTotal, box = $('#change'); if (!box) return;
+  const got = numVal('cash');
+  const diff = got - PAY.total, box = $('#change'); if (!box) return;
   box.className = 'change ' + (diff >= 0 ? 'ok' : 'short');
   box.innerHTML = diff >= 0 ? `<span>Change to return</span><b>${rs(diff)}</b>` : `<span>Still to pay</span><b>${rs(-diff)}</b>`;
-  $('#cash-done').disabled = diff < 0;
+  $('#pay-go').disabled = diff < 0;
 }
-async function pay(t, method) {
-  closeModal();
-  const r = await op(() => api(`/api/tables/${t}/settle`, { method: 'POST', body: { method } }));
-  if (r) { toast(`${tname(t)} settled · ${rs(r.total)} by ${r.method}`); location.hash = '#/'; }
+// Split: typing one amount fills in the other; both must be above 0 and add up to the bill exactly.
+function splitCheck(src) {
+  const total = PAY.total;
+  if (src === 'sp-cash' || src === 'sp-upi') {
+    const other = src === 'sp-cash' ? 'sp-upi' : 'sp-cash', v = numVal(src);
+    if ($('#' + src).value.trim() !== '' && v <= total) $('#' + other).value = total - v;
+  }
+  const cash = numVal('sp-cash'), upi = numVal('sp-upi'), sum = cash + upi, box = $('#sp-check');
+  const ok = sum === total && cash > 0 && upi > 0;
+  box.className = 'change ' + (ok ? 'ok' : 'short');
+  box.innerHTML = sum > total ? `<span>Too much</span><b>${rs(sum - total)} over the bill</b>` : sum < total ? `<span>Still to pay</span><b>${rs(total - sum)}</b>` : !cash || !upi ? `<span>Split needs both</span><b>Use Cash or UPI instead</b>` : `<span>Cash ${rs(cash)} + UPI ${rs(upi)}</span><b>= ${rs(total)} ✓</b>`;
+  $('#pay-go').disabled = !ok;
+  const q = $('#sp-qr');
+  if (q) { const key = upi > 0 && S.settings.upi ? String(upi) : ''; if (q.dataset.amt !== key) { q.dataset.amt = key; q.innerHTML = key ? `<div class="qrbox" data-qr-text="${esc(upiUrl(upi))}" data-size="150"></div><div class="sub" style="margin:-4px 0 12px">UPI QR for ${rs(upi)}</div>` : ''; drawQRs(q); } }
+}
+function creditCheck() {
+  const now = numVal('cr-cash') + numVal('cr-upi'), left = PAY.total - now, box = $('#cr-check');
+  if (!box) return;
+  PAY.paidNow = now > 0;
+  box.className = 'change ' + (left > 0 ? 'short' : 'ok');
+  box.innerHTML = left > 0 ? `<span>${now ? `Paid now ${rs(now)} · on credit` : 'On credit'}</span><b>${rs(left)}</b>` : `<span>Paying it all now</span><b>Use Cash, UPI or Split</b>`;
+  const named = PAY.cust || ($('#cr-name')?.value.trim());
+  $('#pay-go').disabled = !(left > 0 && named);
+}
+// Look up customers while typing the mobile or name: same mobile = same customer. Names are only suggestions.
+function custLookup() {
+  clearTimeout(custTimer);
+  custTimer = setTimeout(async () => {
+    const mob = ($('#cr-mobile')?.value || '').replace(/\D/g, ''), name = ($('#cr-name')?.value || '').trim();
+    const q = mob.length >= 4 ? mob : name.length >= 2 ? name : '';
+    const box = $('#cr-matches'); if (!box) return;
+    if (!q) { box.innerHTML = ''; return; }
+    try {
+      const r = await api('/api/customers?q=' + encodeURIComponent(q));
+      if (!$('#cr-matches')) return;
+      PAY.matches = r.customers;
+      const exact = mob.length === 10 && r.customers.find(c => c.mobile === mob);
+      box.innerHTML = r.customers.length ? `<div class="sub" style="margin-bottom:6px">${exact ? 'This mobile is saved — tap to use:' : 'Existing customers (tap only if it’s the same person):'}</div>${r.customers.slice(0, 5).map(c => `<button class="cm ${exact && exact.id === c.id ? 'hit' : ''}" data-act="cust-pick" data-id="${c.id}">${ico('user', 16)}<span><b>${esc(c.name)}</b> ${c.mobile ? '· ' + esc(c.mobile) : '· no mobile'}</span><span class="${c.balance ? 'owes' : 'sub'}">${c.balance ? 'owes ' + rs(c.balance) : 'nothing due'}</span></button>`).join('')}` : (mob.length === 10 ? '<div class="sub">New customer — will be saved with this mobile.</div>' : '');
+    } catch (e) {}
+  }, 250);
+}
+async function payGo() {
+  if (payBusy || !PAY) return;
+  const P = PAY, body = { method: P.method, key: P.key, expect: P.total };
+  if (P.method === 'Split') { body.cash = numVal('sp-cash'); body.upi = numVal('sp-upi'); }
+  if (P.method === 'Credit') {
+    body.cash = numVal('cr-cash'); body.upi = numVal('cr-upi');
+    if (P.cust) body.customer = { id: P.cust.id };
+    else {
+      const name = $('#cr-name').value.trim(), mobile = $('#cr-mobile').value.trim();
+      if (!name) { $('#cr-name').focus(); return toast('Enter the customer’s name'); }
+      if (mobile && mobile.replace(/\D/g, '').length < 10) { $('#cr-mobile').focus(); return toast('Mobile must be 10 digits, or leave it empty'); }
+      body.customer = { name, mobile };
+    }
+  }
+  payBusy = true; const btn = $('#pay-go'); if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  const r = await op(() => api(`/api/tables/${P.t}/settle`, { method: 'POST', body }));
+  payBusy = false;
+  if (!r) { if ($('#pay-go')) renderPay(); return; }
+  PAY = null; closeModal();
+  const how = r.method === 'Split' ? `Cash ${rs(r.cash)} + UPI ${rs(r.upi)}` : r.method === 'Credit' ? `${rs(r.credit)} on credit · ${r.customer}` : r.method;
+  toast(`${tname(P.t)} settled · ${rs(r.total)} · ${how}${r.billNo ? ` · Bill #${r.billNo}` : ''}`);
+  location.hash = '#/';
 }
 function closeModal() { $('#modal').innerHTML = ''; }
 
@@ -790,7 +919,10 @@ function closeModal() { $('#modal').innerHTML = ''; }
 async function accept(oid) {
   handled.add(oid);
   S.pending = S.pending.filter(o => o.id !== oid); render();
-  const r = await op(() => api(`/api/orders/${oid}/accept`, { method: 'POST' }));
+  const r = await op(() => api(`/api/orders/${oid}/accept`, { method: 'POST' }).catch(e => {
+    if (e.data?.canForce && confirm(`${e.message}\n\nAccept anyway?`)) return api(`/api/orders/${oid}/accept`, { method: 'POST', body: { force: true } });
+    handled.delete(oid); throw e;
+  }));
   if (r) toast(`Added to ${tname(r.table)}`);
 }
 async function reject(oid) {
@@ -801,11 +933,15 @@ async function reject(oid) {
 }
 
 /* ---------------- customer menu ---------------- */
-let cart = {}, lang = 'en', sentFor = null, sending = false;
+let cart = {}, lang = 'en', sending = false, orderNote = '', orderKey = null, ORD = null, ordTimer = null;
 try { lang = localStorage.getItem('palleturi.lang') || 'en'; } catch (e) {}
 const T = {
-  en: { table: 'Table', parcel: 'Parcel', add: 'Add', items: 'items', send: 'Send to counter', sending: 'Sending…', sent: 'Order sent!', sentSub: 'The counter has your order. We’ll bring it to your table shortly.', more: 'Order more', pay: 'Pay at the counter when you’re done.' },
-  te: { table: 'టేబుల్', parcel: 'పార్సెల్', add: 'జోడించు', items: 'ఐటమ్స్', send: 'కౌంటర్‌కు పంపండి', sending: 'పంపుతోంది…', sent: 'ఆర్డర్ పంపబడింది!', sentSub: 'మీ ఆర్డర్ కౌంటర్‌కు చేరింది. త్వరలో మీ టేబుల్‌కు తీసుకొస్తాము.', more: 'ఇంకా ఆర్డర్ చేయండి', pay: 'తిన్న తర్వాత కౌంటర్‌లో చెల్లించండి.' },
+  en: { table: 'Table', parcel: 'Parcel', add: 'Add', items: 'items', send: 'Send to Kitchen', sending: 'Sending…', sent: 'Thank you! Your order has been sent to the kitchen.', more: 'Order more', pay: 'Pay at the counter when you’re done.',
+        note: 'Special instructions (optional)', notePh: 'e.g. less sugar, one tea without milk', orderNo: 'Order number', yourOrder: 'Your order', product: 'Product', qty: 'Qty', price: 'Price', amount: 'Amount', total: 'Total amount', status: 'Order status', date: 'Date', time: 'Time', instr: 'Special instructions', lastOrder: 'View my last order', failed: 'Your order was NOT sent. Please try again or tell the counter.', notFound: 'We couldn’t find this order. Please ask at the counter.', back: 'Back to menu', refresh: 'Status updates on its own',
+        st: { sent: 'Sent to Kitchen', accepted: 'Accepted by the counter', rejected: 'Not accepted — please ask at the counter' } },
+  te: { table: 'టేబుల్', parcel: 'పార్సెల్', add: 'జోడించు', items: 'ఐటమ్స్', send: 'కిచెన్‌కు పంపండి', sending: 'పంపుతోంది…', sent: 'ధన్యవాదాలు! మీ ఆర్డర్ కిచెన్‌కు పంపబడింది.', more: 'ఇంకా ఆర్డర్ చేయండి', pay: 'తిన్న తర్వాత కౌంటర్‌లో చెల్లించండి.',
+        note: 'ప్రత్యేక సూచనలు (ఐచ్ఛికం)', notePh: 'ఉదా: తక్కువ చక్కెర', orderNo: 'ఆర్డర్ నంబర్', yourOrder: 'మీ ఆర్డర్', product: 'ఐటమ్', qty: 'సంఖ్య', price: 'ధర', amount: 'మొత్తం', total: 'మొత్తం ధర', status: 'ఆర్డర్ స్థితి', date: 'తేదీ', time: 'సమయం', instr: 'ప్రత్యేక సూచనలు', lastOrder: 'నా చివరి ఆర్డర్ చూడండి', failed: 'మీ ఆర్డర్ పంపబడలేదు. మళ్ళీ ప్రయత్నించండి లేదా కౌంటర్‌లో చెప్పండి.', notFound: 'ఈ ఆర్డర్ కనబడలేదు. కౌంటర్‌లో అడగండి.', back: 'మెనూకి వెళ్ళండి', refresh: 'స్థితి స్వయంగా మారుతుంది',
+        st: { sent: 'కిచెన్‌కు పంపబడింది', accepted: 'కౌంటర్ అంగీకరించింది', rejected: 'అంగీకరించలేదు — కౌంటర్‌లో అడగండి' } },
 };
 function renderMenu(t) {
   t = +t;
@@ -816,14 +952,7 @@ function renderMenu(t) {
     return;
   }
   if (!(t >= 0 && t <= M.tableCount)) { $('#app').innerHTML = `<div class="c-done"><div><h1>Table not found</h1><p>Please scan the QR on your table again.</p></div></div>`; return; }
-  if (sentFor === t) {
-    $('#app').innerHTML = `<div class="c-done"><div>
-      <div class="cup"><span class="steam"></span><span class="steam"></span><span class="steam"></span><div class="plate"></div><div class="body"></div><div class="handle"></div></div>
-      <h1>${L.sent}</h1><p style="max-width:300px;margin:0 auto 8px">${L.sentSub}</p>
-      <p style="color:#8a6a5f;font-size:14px">${L.pay}</p>
-      <button class="btn gold" data-act="m-more" style="margin-top:16px">${L.more}</button></div></div>`;
-    return;
-  }
+  let lastRef = null; try { lastRef = localStorage.getItem('palleturi.lastOrder.' + t); } catch (e) {}
   const tlabel = t === 0 ? L.parcel : `${L.table} ${t}`;
   const cats = M.cats.map(c => ({ ...c, items: M.items.filter(i => i.cat === c.id) })).filter(c => c.items.length);
   const count = linesCount(cart), total = linesTotal(cart);
@@ -837,6 +966,7 @@ function renderMenu(t) {
         <button class="c-lang" data-act="m-lang">${lang === 'te' ? 'English' : 'తెలుగు'}</button>
         <div class="over"><img src="assets/logo.png" alt="Palleturi Cafe"><span class="tbl">${tlabel}</span></div>
       </header>
+      ${lastRef ? `<a class="c-last" href="#/menu/${t}/order/${esc(lastRef)}">${ico('receipt', 16)} ${L.lastOrder}</a>` : ''}
       ${M.open ? '' : `<div class="c-closed">${lang === 'te' ? 'కేఫ్ ఇప్పుడు మూసివేయబడింది. మెనూ చూడవచ్చు, ఆర్డర్ చేయలేరు.' : 'The cafe is closed right now. You can look at the menu, but ordering is off.'}</div>`}
       <nav class="c-cats">${cats.map(c => `<a href="#" data-act="m-jump" data-cat="${c.id}">${lang === 'te' ? c.te : c.name}</a>`).join('')}</nav>
       ${cats.map(c => `<section class="c-sec" id="sec-${c.id}"><h2 class="serif">${lang === 'te' ? c.te : c.name}</h2>
@@ -844,61 +974,147 @@ function renderMenu(t) {
           ${!M.open ? '' : cart[i.id] ? `<span class="stepper"><button data-act="m-dec" data-id="${i.id}" aria-label="Remove one">−</button><span>${cart[i.id]}</span><button data-act="m-add" data-id="${i.id}" aria-label="Add one">+</button></span>`
           : `<button class="c-add" data-act="m-add" data-id="${i.id}">${L.add}</button>`}</div>`).join('')}
       </section>`).join('')}
+      ${count && M.open ? `<section class="c-sec"><label class="c-note-l" for="m-note">${L.note}</label><textarea id="m-note" class="c-note" maxlength="140" rows="2" placeholder="${esc(L.notePh)}">${esc(orderNote)}</textarea></section>` : ''}
       ${count && M.open ? `<div class="c-bar"><div class="sum">${count} ${L.items} · <b>${rs(total)}</b></div><button class="btn gold" data-act="m-send" data-t="${t}" ${sending ? 'disabled' : ''}>${sending ? L.sending : L.send}</button></div>` : ''}
     </div>`;
   window.scrollTo(0, y);
 }
 async function sendOrder(t) {
   if (!linesCount(cart) || sending) return;
+  // One key per cart: tapping again or retrying after a network error can't create a second order.
+  orderKey = orderKey || newKey();
   sending = true; render();
   try {
-    await api('/api/orders', { method: 'POST', body: { table: t, lines: cart } });
-    cart = {}; sentFor = t; window.scrollTo(0, 0);
-  } catch (e) { toast(e.message); }
-  sending = false; render();
+    const r = await api('/api/orders', { method: 'POST', body: { table: t, lines: cart, note: orderNote, key: orderKey } });
+    cart = {}; orderNote = ''; orderKey = null;
+    try { localStorage.setItem('palleturi.lastOrder.' + t, r.ref); } catch (e) {}
+    sending = false; ORD = null;
+    location.hash = `#/menu/${t}/order/${r.ref}`; // the confirmation page reads the saved order
+    return;
+  } catch (e) {
+    sending = false; render();
+    if (e.status) orderKey = null; // the server answered "no": nothing was saved, a new try is a new order
+    customerError(e.status === 409 || e.status === 423 || e.status === 429 ? e.message : `${T[lang].failed} (${e.message})`);
+    if (e.status === 409) { M = null; render(); } // menu/stock changed: reload it
+  }
+}
+function customerError(msg) {
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet c-err" role="alertdialog"><h1>⚠️</h1><p>${esc(msg)}</p><button class="btn gold block" data-act="close-modal">OK</button></div></div>`;
+}
+
+// Customer's confirmation: the saved order from the server (survives refresh), with its live status.
+function renderOrderDone(t, ref) {
+  const L = T[lang];
+  clearTimeout(ordTimer);
+  if (!ORD || ORD.ref !== ref) {
+    ORD = { ref, loading: true };
+    $('#app').innerHTML = `<div class="c-done"><div class="sub">…</div></div>`;
+    api('/api/orders/public/' + encodeURIComponent(ref)).then(o => { ORD = { ref, o }; render(); }).catch(e => { ORD = { ref, err: e.status === 404 ? L.notFound : e.message }; render(); });
+    return;
+  }
+  if (ORD.loading) return;
+  if (ORD.err) {
+    $('#app').innerHTML = `<div class="c-done"><div><h1>${esc(ORD.err)}</h1><a class="btn gold" href="#/menu/${+t}" style="margin-top:16px">${L.back}</a></div></div>`;
+    return;
+  }
+  const o = ORD.o, nm = l => lang === 'te' && l.te ? l.te : l.name;
+  const place = o.table === 0 ? L.parcel : `${L.table} ${o.table}`;
+  $('#app').innerHTML = `
+    <div class="cust confirm" lang="${lang === 'te' ? 'te' : 'en'}">
+      <div class="c-receipt">
+        <button class="c-lang" data-act="m-lang">${lang === 'te' ? 'English' : 'తెలుగు'}</button>
+        <img class="c-logo" src="assets/logo.png" alt="${esc(o.cafe)}">
+        <div class="done-ico">${ico('check', 34)}</div>
+        <h1>${L.sent}</h1>
+        <div class="c-meta">
+          <div><span>${L.orderNo}</span><b class="ono">#${o.no}</b></div>
+          <div><span>${esc(place)}</span><b>${esc(o.cafe)}</b></div>
+          <div><span>${L.date}</span><b>${esc(o.date)}</b></div>
+          <div><span>${L.time}</span><b>${esc(o.time)}</b></div>
+        </div>
+        <h2>${L.yourOrder}</h2>
+        <table class="c-lines">
+          <thead><tr><th>${L.product}</th><th class="r">${L.qty}</th><th class="r">${L.price}</th><th class="r">${L.amount}</th></tr></thead>
+          <tbody>${o.lines.map(l => `<tr><td>${esc(nm(l))}</td><td class="r">${l.qty}</td><td class="r">${rs(l.price)}</td><td class="r">${rs(l.amount)}</td></tr>`).join('')}</tbody>
+          <tfoot><tr><td colspan="3">${L.total}</td><td class="r">${rs(o.total)}</td></tr></tfoot>
+        </table>
+        ${o.note ? `<div class="c-instr"><span>${L.instr}</span>${esc(o.note)}</div>` : ''}
+        <div class="c-status st-${esc(o.status)}"><span>${L.status}</span><b>${esc(L.st[o.status] || o.statusText)}</b></div>
+        ${o.status === 'sent' ? `<p class="sub small">${L.refresh}</p>` : ''}
+        <p class="c-pay">${L.pay}</p>
+        <a class="btn gold block" href="#/menu/${o.table}">${L.more}</a>
+      </div>
+    </div>`;
+  // Check the status every 10 s while waiting for the counter.
+  if (o.status === 'sent') ordTimer = setTimeout(() => {
+    if (parts()[3] !== ref) return;
+    api('/api/orders/public/' + encodeURIComponent(ref)).then(x => { if (parts()[3] === ref) { ORD = { ref, o: x }; render(); } }).catch(() => { ordTimer = setTimeout(() => render(), 10000); });
+  }, 10000);
 }
 
 /* ---------------- report: one day, last 7 days, last 30 days ---------------- */
-let RQ = { range: 'day', day: null }, INS = null, repAll = false;
-const RANGES = [['day', 'Day'], ['week', '7 days'], ['month', '30 days']];
+let RQ = { range: 'day', day: null, start: null, end: null }, INS = null, repAll = false, repTab = 'sales', CLS = null;
+const RANGES = [['day', 'Day'], ['week', '7 days'], ['month', '30 days'], ['custom', 'Custom']];
 const SPAN = { day: 1, week: 7, month: 30 };
 const shiftDay = (k, n) => { const d = new Date(k + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 const fmtDay = (k, o = { weekday: 'short', day: 'numeric', month: 'short' }) => new Date(k + 'T12:00:00Z').toLocaleDateString('en-IN', { ...o, timeZone: 'UTC' });
 async function loadReport() {
-  const q = `range=${RQ.range}&day=${RQ.day || ''}`;
-  const [ins, rep] = await Promise.all([
-    api('/api/insights?' + q),
-    RQ.range === 'day' ? api('/api/report' + (RQ.day ? '?day=' + RQ.day : '')) : Promise.resolve(null),
-  ]);
+  if (repTab === 'closing') { CLS = (await api('/api/closings')).closings; return; }
+  const q = RQ.range === 'custom' ? `range=custom&start=${RQ.start || ''}&end=${RQ.end || ''}` : `range=${RQ.range}&day=${RQ.day || ''}`;
+  const ins = await api('/api/insights?' + q);
+  const rep = ins.days === 1 ? await api('/api/report?day=' + ins.end) : null;
   INS = ins; R = rep;
+  if (RQ.range === 'custom') { RQ.start = ins.start; RQ.end = ins.end; }
 }
-function reloadReport() { INS = null; render(); loadReport().then(render).catch(e => toast(e.message)); }
+function reloadReport() { INS = null; CLS = null; render(); loadReport().then(render).catch(e => toast(e.message)); }
+// Cash closing history: what the drawer should have had vs what was counted, each night.
+function viewClosings() {
+  if (!CLS) return '<p class="sub">Loading…</p>';
+  if (!CLS.length) return '<div class="panel"><p class="sub">No closings yet. Close the cafe at night (Tables → Close cafe) to record the cash check.</p></div>';
+  const short = CLS.filter(c => c.diff < 0).reduce((a, c) => a + c.diff, 0);
+  return `<div class="panel">
+    <h2>${ico('cash', 18)} Cash closing history</h2>
+    <p class="sub" style="margin-top:-6px">Only physical cash: opening cash + cash from bills + cash collected against credit. UPI is not counted.${short ? ` Total short in this list: <b style="color:var(--red)">${rs(-short)}</b>.` : ''}</p>
+    <div class="tbl-wrap"><table class="list grid-tbl closings"><thead><tr><th>Day</th><th class="r">Opening cash</th><th class="r">Cash sales</th><th class="r">Credit cash</th><th class="r">Expected</th><th class="r">Counted</th><th class="r">Difference</th><th class="r">UPI (not in drawer)</th><th>Closed by</th><th>Note</th></tr></thead><tbody>
+      ${CLS.map(c => `<tr><td><b>${fmtDay(c.day)}</b><div class="sub">${timeStr(new Date(c.at))}</div></td><td class="r">${rs(c.float)}</td><td class="r">${c.cashSales === null ? '—' : rs(c.cashSales)}</td><td class="r">${rs(c.creditCash)}</td><td class="r">${rs(c.expected)}</td><td class="r"><b>${rs(c.counted)}</b></td><td class="r ${c.diff < 0 ? 'neg' : c.diff > 0 ? 'pos' : ''}">${diffText(c.diff)}</td><td class="r">${rs(c.upi)}</td><td>${esc(c.by)}</td><td>${esc(c.note)}</td></tr>`).join('')}
+    </tbody></table></div></div>`;
+}
 function trend(p, unit = '%') {
   if (p === null || p === undefined) return '';
   return `<span class="trend ${p > 0 ? 'up' : p < 0 ? 'down' : ''}">${p > 0 ? '▲' : p < 0 ? '▼' : '•'} ${Math.abs(p)}${unit}</span>`;
 }
 function periodLabel(x) {
+  if (x.days === 1 && x.range === 'custom') x = { ...x, range: 'day' };
   if (x.range === 'day') return x.end === x.today ? 'Today' : x.end === shiftDay(x.today, -1) ? 'Yesterday' : fmtDay(x.end, { weekday: 'long', day: 'numeric', month: 'long' });
   return `${fmtDay(x.start, { day: 'numeric', month: 'short' })} – ${fmtDay(x.end, { day: 'numeric', month: 'short' })}`;
 }
-function vsLabel(x) { return x.range === 'day' ? 'vs day before' : `vs previous ${SPAN[x.range]} days`; }
+function vsLabel(x) { return x.days === 1 ? 'vs day before' : `vs previous ${x.days} days`; }
 
 function viewReport() {
   const x = INS;
+  const tabs = `<div class="seg"><button class="${repTab === 'sales' ? 'on' : ''}" data-act="rep-tab" data-tab="sales">Sales</button><button class="${repTab === 'closing' ? 'on' : ''}" data-act="rep-tab" data-tab="closing">Cash closing</button></div>`;
+  if (repTab === 'closing') return `<div class="rep-head"><h1>Reports</h1>${tabs}</div>` + viewClosings();
+  const maxDay = x ? x.today : '';
+  const picker = RQ.range === 'custom'
+    ? `<div class="rep-dates">${ico('calendar', 16)}<input type="date" id="rep-from" value="${x ? x.start : ''}" max="${maxDay}" aria-label="From"><span>to</span><input type="date" id="rep-to" value="${x ? x.end : ''}" max="${maxDay}" aria-label="To"><button class="btn gold small" data-act="rep-custom">Show</button></div>`
+    : `<label class="rep-dates" title="Pick a date">${ico('calendar', 16)}<input type="date" id="rep-day" value="${x ? x.end : ''}" max="${maxDay}" aria-label="${RQ.range === 'day' ? 'Pick a day' : 'Period ending on'}"></label>`;
   const head = `<div class="rep-head">
-      <h1>Reports</h1>
+      <h1>Reports</h1>${tabs}
       <div class="seg">${RANGES.map(([k, n]) => `<button class="${RQ.range === k ? 'on' : ''}" data-act="rep-range" data-r="${k}">${n}</button>`).join('')}</div>
       <div class="rep-step">
         <button class="btn ghost small" data-act="rep-step" data-n="-1" aria-label="Earlier">${ico('back', 16)}</button>
         <b>${x ? periodLabel(x) : '…'}</b>
         <button class="btn ghost small flip" data-act="rep-step" data-n="1" aria-label="Later" ${!x || x.end >= x.today ? 'disabled' : ''}>${ico('back', 16)}</button>
       </div>
+      ${picker}
+      ${x && x.end !== x.today ? `<button class="btn ghost small" data-act="rep-today">Today</button>` : ''}
     </div>`;
   if (!x) return head + `<p class="sub">Loading…</p>`;
   const top = x.items[0]?.qty || 1;
   const shown = repAll ? x.items : x.items.slice(0, 10);
   const vs = vsLabel(x);
-  const isToday = x.range === 'day' && x.end === x.today;
+  const isToday = x.days === 1 && x.end === x.today;
+  const oneDay = x.days === 1;
 
   const best = x.items.length ? `<div class="best">${shown.map(i => `
       <div class="b-row">
@@ -910,7 +1126,7 @@ function viewReport() {
         <div class="b-chg">${i.prevQty ? trend(i.qty - i.prevQty, '') : `<span class="trend new">new</span>`}</div>
       </div>`).join('')}</div>
       ${x.items.length > 10 ? `<button class="btn ghost block small" style="margin-top:10px" data-act="rep-all">${repAll ? 'Show top 10' : `Show all ${x.items.length} items`}</button>` : ''}`
-    : `<p class="sub">No bills settled ${x.range === 'day' ? 'on this day' : 'in these days'}.${isToday ? ' In Settings you can load a demo day to see how this looks.' : ''}</p>`;
+    : `<p class="sub">No bills settled ${oneDay ? 'on this day' : 'in these days'}.</p>`;
 
   const moves = (x.rising.length || x.falling.length) ? `<h2 style="margin-top:22px">Changes ${vs}</h2>
       ${x.rising.length ? `<div class="mv up"><span>Selling more</span>${x.rising.map(m => `<i>${esc(m.name)} <b>+${m.diff}</b></i>`).join('')}</div>` : ''}
@@ -920,7 +1136,7 @@ function viewReport() {
       <div class="mv">${x.notSelling.map(m => `<i>${esc(m.name)}</i>`).join('')}</div>` : '';
 
   let chart;
-  if (x.range === 'day') {
+  if (oneDay) {
     const hours = Array.from({ length: 15 }, (_, i) => i + 8); // 8 AM – 10 PM
     const max = Math.max(1, ...x.byHour.slice(8, 23));
     chart = `<h2>Sales by hour</h2>
@@ -929,16 +1145,16 @@ function viewReport() {
       <div class="bars-x">${hours.map(h => `<span>${h % 3 === 2 ? hourLabel(h).replace(' ', '') : ''}</span>`).join('')}</div>`;
   } else {
     const max = Math.max(1, ...x.daily.map(d => d.total));
-    const every = x.range === 'week' ? 1 : 5;
+    const every = x.daily.length <= 7 ? 1 : x.daily.length <= 31 ? 5 : 15;
     chart = `<h2>Sales by day</h2>
       ${x.bestDay ? `<p class="sub" style="margin-top:-6px">Best day: ${fmtDay(x.bestDay.day)} · ${rs(x.bestDay.total)}</p>` : ''}
       <div class="bars">${x.daily.map(d => `<div class="${x.bestDay && d.day === x.bestDay.day ? 'top1' : ''}" style="height:${(d.total / max) * 100}%" title="${fmtDay(d.day)}: ${rs(d.total)} · ${d.bills} bills"></div>`).join('')}</div>
-      <div class="bars-x">${x.daily.map((d, i) => `<span>${(x.daily.length - 1 - i) % every === 0 ? (x.range === 'week' ? fmtDay(d.day, { weekday: 'short' }) : fmtDay(d.day, { day: 'numeric' })) : ''}</span>`).join('')}</div>`;
+      <div class="bars-x">${x.daily.map((d, i) => `<span>${(x.daily.length - 1 - i) % every === 0 ? (x.daily.length <= 7 ? fmtDay(d.day, { weekday: 'short' }) : fmtDay(d.day, { day: 'numeric' })) : ''}</span>`).join('')}</div>`;
   }
 
   const voids = x.voids.count ? `<div class="panel void-panel">
       <h2>${ico('trash', 18)} Cleared bills · ${x.voids.count} · ${rs(x.voids.amount)}</h2>
-      <table class="list">${x.voids.list.map(v => `<tr><td><b>${tname(v.table)}</b> · ${esc(v.reason)}<div class="sub">${x.range === 'day' ? '' : fmtDay(v.day) + ' · '}${timeStr(new Date(v.at))} by ${esc(v.by)} · ${v.lines.map(l => `${l.qty} × ${esc(l.name)}`).join(', ') || 'empty'}</div></td><td class="r">${rs(v.total)}</td></tr>`).join('')}</table>
+      <table class="list">${x.voids.list.map(v => `<tr><td><b>${tname(v.table)}</b> · ${esc(v.reason)}<div class="sub">${oneDay ? '' : fmtDay(v.day) + ' · '}${timeStr(new Date(v.at))} by ${esc(whoName(v))} · ${v.lines.map(l => `${l.qty} × ${esc(l.name)}`).join(', ') || 'empty'}</div></td><td class="r">${rs(v.total)}</td></tr>`).join('')}</table>
     </div>` : '';
 
   const wa = isToday && R ? `<div class="panel">
@@ -955,7 +1171,20 @@ function viewReport() {
         <div class="k sm">${trend(x.change.total)} ${x.change.total !== null ? vs : ''}${x.profit !== null ? ` · profit ${rs(x.profit)}` : ''}</div></div>
       <div class="stat"><div class="k">Bills</div><div class="v">${x.bills}</div><div class="k sm">${trend(x.change.bills)}</div></div>
       <div class="stat"><div class="k">Average bill</div><div class="v">${rs(x.avgBill)}</div><div class="k sm">${x.prev.avgBill ? `was ${rs(x.prev.avgBill)}` : ''}</div></div>
-      <div class="stat"><div class="k">UPI · Cash</div><div class="v sm">${rs(x.upi)} <small>·</small> ${rs(x.cash)}</div></div>
+      <div class="stat"><div class="k">Cash · UPI</div><div class="v sm">${rs(x.cash)} <small>·</small> ${rs(x.upi)}</div><div class="k sm">from bills</div></div>
+    </div>
+    <div class="panel pay-panel">
+      <h2>${ico('cash', 18)} Money ${oneDay ? 'this day' : 'in these days'}</h2>
+      <div class="pay-grid">
+        <div><span>Total sales</span><b>${rs(x.total)}</b><small>${x.bills} bill${x.bills === 1 ? '' : 's'}${x.qrOrders ? ` · ${x.qrOrders} QR order${x.qrOrders === 1 ? '' : 's'}` : ''}</small></div>
+        <div><span>Cash collection</span><b>${rs(x.received.cash)}</b><small>bills ${rs(x.cash)}${x.creditIn.cash ? ` + credit ${rs(x.creditIn.cash)}` : ''}</small></div>
+        <div><span>UPI collection</span><b>${rs(x.received.upi)}</b><small>bills ${rs(x.upi)}${x.creditIn.upi ? ` + credit ${rs(x.creditIn.upi)}` : ''}</small></div>
+        <div><span>Split payments</span><b>${x.split.count}</b><small>${x.split.count ? `${rs(x.split.total)} = cash ${rs(x.split.cash)} + UPI ${rs(x.split.upi)}` : 'none'}</small></div>
+        <div class="cr"><span>Given on credit</span><b>${rs(x.credit)}</b><small>${x.creditBills} bill${x.creditBills === 1 ? '' : 's'}</small></div>
+        <div class="cr"><span>Credit collected</span><b>${rs(x.creditIn.cash + x.creditIn.upi)}</b><small>${x.creditIn.count} payment${x.creditIn.count === 1 ? '' : 's'}</small></div>
+        <div class="cr"><span>Outstanding credit (now)</span><b>${rs(x.outstanding)}</b><small><a href="#/credit">${x.outstandingBills} open bill${x.outstandingBills === 1 ? '' : 's'} →</a></small></div>
+        <div><span>Bills by method</span><b class="sm">${Object.entries(x.methods).filter(([, n]) => n).map(([m, n]) => `${m} ${n}`).join(' · ') || '—'}</b></div>
+      </div>
     </div>
     <div class="rgrid">
       <div class="panel"><h2>${ico('chart', 18)} Best sellers</h2>${best}${moves}${dead}</div>
@@ -984,26 +1213,53 @@ async function sendReport() {
 }
 
 /* ---------------- QR stickers ---------------- */
+// Printing uses its own A4 pages (#print-area), never the screen layout, so a sticker is
+// never cut across two pages: "1 per page" = one large centred sticker on each A4 sheet.
+const stickerHTML = (t, size, link) => `
+  <div class="sticker">
+    <img class="logo" src="assets/logo.png" alt="Palleturi Cafe">
+    <div class="tn">${t === 0 ? 'PARCEL' : 'TABLE ' + t}</div>
+    <div class="qrbox" data-qr-text="${esc(menuUrl(t))}" data-size="${size}"></div>
+    <div class="cap">Scan to order<br>ఆర్డర్ చేయడానికి స్కాన్ చేయండి</div>
+    ${link ? `<div class="no-print sk-acts"><button class="btn small" data-act="print-one" data-t="${t}">${ico('printer', 15)} Print</button><a href="${esc(menuUrl(t))}" target="_blank" rel="noopener">Open as customer ↗</a></div>` : ''}
+  </div>`;
 function viewQR() {
   const list = [...Array.from({ length: S.tableCount }, (_, i) => i + 1), 0];
   return `
-    <div class="no-print" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px">
+    <div class="no-print qr-head">
       <div><h1>QR stickers</h1><div class="sub">Print and stick one on each table. Scanning opens that table’s menu.</div></div>
-      <button class="btn gold" data-act="print">Print stickers</button>
+      <div class="row">
+        <button class="btn gold" data-act="print" data-per="1">${ico('printer', 18)} Print all · 1 per page</button>
+        <button class="btn ghost" data-act="print" data-per="4">4 per page</button>
+      </div>
     </div>
-    <div class="stickers">${list.map(t => `
-      <div class="sticker">
-        <img class="logo" src="assets/logo.png" alt="Palleturi Cafe">
-        <div class="tn">${t === 0 ? 'PARCEL' : 'TABLE ' + t}</div>
-        <div class="qrbox" data-qr-text="${esc(menuUrl(t))}" data-size="150"></div>
-        <div class="cap">Scan to order<br>ఆర్డర్ చేయడానికి స్కాన్ చేయండి</div>
-        <a class="no-print" href="${esc(menuUrl(t))}" target="_blank" rel="noopener" style="font-size:12px;opacity:.8">Open as customer ↗</a>
-      </div>`).join('')}</div>`;
+    <div class="stickers">${list.map(t => stickerHTML(t, 150, true)).join('')}</div>`;
+}
+function printStickers(list, per) {
+  document.getElementById('print-area')?.remove();
+  const size = per === 1 ? 420 : 200; // px; 420 px ≈ 11 cm on A4, easy to scan from a table
+  const pages = [];
+  for (let i = 0; i < list.length; i += per) pages.push(list.slice(i, i + per));
+  const area = document.createElement('div');
+  area.id = 'print-area';
+  area.className = per === 1 ? 'one' : 'four';
+  area.innerHTML = pages.map(pg => `<section class="print-page">${pg.map(t => stickerHTML(t, size, false)).join('')}</section>`).join('');
+  document.body.appendChild(area);
+  document.body.classList.add('printing');
+  drawQRs(area);
+  const done = () => { document.body.classList.remove('printing'); area.remove(); window.removeEventListener('afterprint', done); };
+  window.addEventListener('afterprint', done);
+  // Wait for the QR images and the logo to be ready before opening the print dialog.
+  const imgs = [...area.querySelectorAll('img')];
+  Promise.all(imgs.map(im => im.complete ? 0 : new Promise(r => { im.onload = im.onerror = r; }))).then(() => setTimeout(() => window.print(), 450));
 }
 
 /* ---------------- settings ---------------- */
+let OPS = null;
+async function loadOps() { try { OPS = (await api('/api/operators')).operators; } catch (e) { OPS = []; } }
 function viewSettings() {
   const st = S.settings;
+  if (OPS === null && !viewSettings.loading) { viewSettings.loading = true; loadOps().then(() => { viewSettings.loading = false; if (parts()[0] === 'settings' && !$('#modal').innerHTML) render(); }); }
   return `
     <h1>Settings</h1>
     <div class="rgrid">
@@ -1017,13 +1273,18 @@ function viewSettings() {
           <div class="field"><label for="sp">Staff PIN</label><input id="sp" data-set="staffPin" data-dirty="cafe" inputmode="numeric" maxlength="4" value="${esc(st.staffPin)}"></div>
         </div>
         <div class="save-bar"><span class="sub" id="save-cafe-note">All changes saved</span><button class="btn gold" id="save-cafe" data-act="save-cafe" disabled>Save</button></div>
-        <p class="sub">Staff can take orders and settle bills. Only the owner sees the report, QR stickers and settings.</p>
+        <p class="sub">Staff can take orders, settle bills (cash, UPI, split, credit) and see the Credit list. Only the owner sees reports, stock, QR stickers and settings.</p>
         <p class="sub">Nightly WhatsApp: ${st.waAuto ? 'sends automatically from the server.' : 'one-tap reminder at 10 PM (automatic sending not set up on the server).'}</p>
-        <h2 style="margin-top:22px">Demo</h2>
-        <div class="row">
-          <button class="btn" data-act="seed">Load a demo day</button>
-          <button class="btn ghost" data-act="reset">Clear all bills</button>
-        </div>
+        <h2 style="margin-top:22px">Credit (udhaar)</h2>
+        <label class="qr-row"><input type="checkbox" class="switch" data-act="set-toggle" data-key="staffCollectCredit" ${st.staffCollectCredit ? 'checked' : ''}><span>Staff PIN can take credit payments</span></label>
+        <div class="field"><label for="duedays">Credit is overdue after (days)</label><input id="duedays" data-set="creditDueDays" data-dirty="cafe" inputmode="numeric" maxlength="3" value="${st.creditDueDays}"></div>
+        <div class="save-bar"><span class="sub" id="save-cafe-note2"></span><button class="btn gold small" data-act="save-cafe">Save</button></div>
+      </div>
+      <div class="panel">
+        <h2>Operators</h2>
+        <p class="sub" style="margin-top:-6px">Give each person their own PIN. Bills, credit and stock changes then show their name. The shared staff PIN keeps working as “Staff”.</p>
+        ${OPS === null ? '<p class="sub">Loading…</p>' : OPS.length ? `<div class="ops">${OPS.map(o => `<div class="line ${o.active ? '' : 'off'}"><span class="nm">${ico('user', 16)} ${esc(o.name)}${o.active ? '' : ' <span class="chip">removed</span>'}${o.canCollectCredit ? '' : ' <span class="chip">no credit payments</span>'}</span><b class="pr">PIN ${esc(o.pin)}</b><button class="btn ghost small" data-act="op-edit" data-id="${o.id}">Edit</button></div>`).join('')}</div>` : '<p class="sub">No operators yet.</p>'}
+        <button class="btn gold" style="margin-top:12px" data-act="op-add">${ico('plus', 16)} Add operator</button>
       </div>
       <div class="panel">
         <h2>Menu & prices</h2>
@@ -1034,15 +1295,7 @@ function viewSettings() {
             <b class="pr">${rs(i.price)}</b>
             <button class="btn ghost small" data-act="item-edit" data-id="${i.id}">Edit</button>
           </div>`).join('')}`).join('')}
-        <h2 style="margin-top:22px">Add item</h2>
-        <div class="row">
-          <input class="ipt" id="ni-name" placeholder="Item name">
-          <select class="ipt" id="ni-cat">${S.cats.map(c => `<option value="${c.id}">${c.name}</option>`).join('')}</select>
-        </div>
-        <div class="row" style="margin-top:10px">
-          <input class="ipt" id="ni-price" inputmode="numeric" placeholder="Price ₹">
-          <button class="btn gold" data-act="add-item">Add</button>
-        </div>
+        <button class="btn gold" style="margin-top:22px" data-act="add-item">${ico('plus', 16)} Add product</button>
       </div>
     </div>`;
 }
@@ -1085,8 +1338,19 @@ document.addEventListener('click', async e => {
     case 'clear': return openClear(t);
     case 'clr-reason': document.querySelectorAll('#clr-reason button').forEach(b => b.classList.toggle('on', b === el)); $('#clr-note').placeholder = el.dataset.r === 'Other' ? 'Write the reason' : 'Add details (optional)'; return;
     case 'clr-go': return clearGo(t);
-    case 'rep-range': RQ.range = el.dataset.r; repAll = false; return reloadReport();
-    case 'rep-step': { if (!INS) return; const base = INS.end, today = INS.today; let d = shiftDay(base, (+el.dataset.n) * SPAN[RQ.range]); if (today && d >= today) d = null; RQ.day = d; return reloadReport(); }
+    case 'rep-range': {
+      if (el.dataset.r === 'custom' && RQ.range !== 'custom') { RQ.end = INS?.end || null; RQ.start = INS ? shiftDay(INS.end, -6) : null; }
+      RQ.range = el.dataset.r; repAll = false; return reloadReport();
+    }
+    case 'rep-step': {
+      if (!INS) return;
+      const n = +el.dataset.n, span = INS.days, today = INS.today;
+      if (RQ.range === 'custom') { let e2 = shiftDay(INS.end, n * span); if (e2 > today) e2 = today; RQ.end = e2; RQ.start = shiftDay(e2, -(span - 1)); return reloadReport(); }
+      let d = shiftDay(INS.end, n * SPAN[RQ.range]); if (today && d >= today) d = null; RQ.day = d; return reloadReport();
+    }
+    case 'rep-custom': { const a = $('#rep-from').value, b = $('#rep-to').value; if (!a || !b) return toast('Pick both dates'); RQ.start = a <= b ? a : b; RQ.end = a <= b ? b : a; return reloadReport(); }
+    case 'rep-today': RQ.day = null; if (RQ.range === 'custom') { RQ.range = 'day'; } return reloadReport();
+    case 'rep-tab': repTab = el.dataset.tab; return reloadReport();
     case 'rep-all': repAll = !repAll; return render();
     case 'save-cafe': return saveCafe();
     case 'save-stk': return saveStk();
@@ -1097,7 +1361,6 @@ document.addEventListener('click', async e => {
     case 'send': { const tb = S.tables[t]; if (tb) { tb.sent = { ...tb.lines }; render(); } const r = await op(() => api(`/api/tables/${t}/send`, { method: 'POST' })); if (r) toast(`Order sent · ${r.count} item${r.count === 1 ? '' : 's'}`); return; }
     case 'push-on': return enablePush();
     case 'push-off': return disablePush();
-    case 'push-test': { const r = await op(() => api('/api/push/test', { method: 'POST' })); if (r) toast(r.phones ? `Test sent to ${r.phones} phone${r.phones === 1 ? '' : 's'}` : 'No phones are signed up yet'); return; }
     case 'push-hide': try { localStorage.setItem('palleturi.pushBanner', 'hide'); } catch (x) {} return render();
     case 'stk-filter': stockFilter = el.dataset.f; return render();
     case 'stk-tab': stockTab = el.dataset.tab; return render();
@@ -1107,9 +1370,9 @@ document.addEventListener('click', async e => {
     case 'stk-remove': return openRemove(el.dataset.id);
     case 'stk-reason': document.querySelectorAll('#stk-reason button').forEach(b => b.classList.toggle('on', b === el)); return;
     case 'stk-track': { const on = el.dataset.on === '1'; const r = await op(() => api(`/api/stock/${el.dataset.id}/settings`, { method: 'PUT', body: { track: on } })); if (r) { closeModal(); toast(on ? 'Now tracking this item' : 'Stopped tracking'); await loadStock(); render(); } return; }
-    case 'stk-in-save': { const qty = stockInTotal(); if (!qty) return; const bill = $('#stk-bill').value.trim(); return stockSave(`/api/stock/${el.dataset.id}/in`, { qty, billAmount: bill === '' ? null : bill, supplier: $('#stk-supplier').value }, r => `Added ${qty} · now ${r.stock} in stock`); }
-    case 'stk-count-save': { const actual = ($('#stk-actual').value || '').replace(/\D/g, ''); if (actual === '') return; return stockSave(`/api/stock/${el.dataset.id}/count`, { actual: +actual }, r => r.diff === null ? 'Count saved' : r.diff === 0 ? 'Count matches ✓' : r.diff < 0 ? `Count saved · ${-r.diff} missing` : `Count saved · ${r.diff} extra`); }
-    case 'stk-remove-save': { const qty = numIn('stk-rm'); if (!qty) return toast('Enter how many'); const reason = $('#stk-reason .on')?.dataset.r || 'other'; return stockSave(`/api/stock/${el.dataset.id}/remove`, { qty, reason }, r => `Removed ${qty} · now ${r.stock} in stock`); }
+    case 'stk-in-save': { const qty = stockInTotal(); if (!qty) return; const bill = $('#stk-bill').value.trim(), pp = $('#stk-pprice').value.trim(); return stockSave(`/api/stock/${el.dataset.id}/in`, { packs: numIn('stk-packs'), packSize: numIn('stk-size'), loose: numIn('stk-loose'), packPrice: pp === '' ? null : pp, billAmount: bill === '' ? null : bill, supplier: $('#stk-supplier').value }, r => `Added ${qty} · now ${r.stock} in stock`); }
+    case 'stk-count-save': { const actual = ($('#stk-actual').value || '').replace(/\D/g, ''); if (actual === '') return; return stockSave(`/api/stock/${el.dataset.id}/count`, { actual: +actual, reason: $('#stk-why').value }, r => r.diff === null ? 'Count saved' : r.diff === 0 ? 'Count matches ✓' : r.diff < 0 ? `Count saved · ${-r.diff} missing` : `Count saved · ${r.diff} extra`); }
+    case 'stk-remove-save': { const qty = numIn('stk-rm'); if (!qty) return toast('Enter how many'); const reason = $('#stk-reason .on')?.dataset.r || 'other'; return stockSave(`/api/stock/${el.dataset.id}/remove`, { qty, reason, note: $('#stk-rmnote').value }, r => `Removed ${qty} · now ${r.stock} in stock`); }
     case 'open-day': return openOpenDay();
     case 'reopen-day': return openReopen();
     case 'reopen-go': { const r = await op(() => api('/api/day/reopen', { method: 'POST' })); if (r) { closeModal(); toast(`Cafe reopened · ${rs(r.float)} in the drawer`); } return; }
@@ -1120,34 +1383,41 @@ document.addEventListener('click', async e => {
     case 'close-lock': closeModal(); return logout();
     case 'pay-open': return openPay(t, el.dataset.m);
     case 'cash-quick': $('#cash').value = el.dataset.v; return updateChange();
-    case 'pay': return pay(t, el.dataset.m);
+    case 'pay-tab': if (PAY) { PAY.method = el.dataset.m; renderPay(); } return;
+    case 'pay-go': return payGo();
+    case 'cust-pick': if (PAY) { PAY.cust = PAY.matches.find(c => c.id === el.dataset.id) || null; renderPay(); } return;
+    case 'cust-clear': if (PAY) { PAY.cust = null; renderPay(); } return;
     case 'accept': return accept(el.dataset.oid);
     case 'reject': return reject(el.dataset.oid);
     case 'm-add': cart[el.dataset.id] = (cart[el.dataset.id] || 0) + 1; return render();
     case 'm-dec': cart[el.dataset.id]--; if (cart[el.dataset.id] <= 0) delete cart[el.dataset.id]; return render();
     case 'm-send': return sendOrder(t);
-    case 'm-more': sentFor = null; return render();
     case 'm-lang': lang = lang === 'te' ? 'en' : 'te'; try { localStorage.setItem('palleturi.lang', lang); } catch (x) {} return render();
     case 'm-jump': e.preventDefault(); document.getElementById('sec-' + el.dataset.cat)?.scrollIntoView({ behavior: 'smooth' }); return;
     case 'wa-send': return sendReport();
-    case 'print': return window.print();
-    case 'seed': { const r = await op(() => api('/api/demo/seed', { method: 'POST' })); if (r) toast(`Demo day loaded (${r.count} bills) — open Today’s report`); return; }
-    case 'reset': if (confirm('Delete ALL bills, open tables and QR orders? This cannot be undone.')) { const r = await op(() => api('/api/reset', { method: 'POST' })); if (r) toast('All bills cleared'); } return;
-    case 'add-item': {
-      const name = $('#ni-name').value.trim(), price = parseInt($('#ni-price').value, 10), cat = $('#ni-cat').value;
-      if (!name || !(price > 0)) return toast('Enter a name and price');
-      const r = await op(() => api('/api/items', { method: 'POST', body: { name, cat, price } }));
-      if (r) toast(`${name} added`);
-      return;
-    }
+    case 'print': return printStickers([...Array.from({ length: S.tableCount }, (_, i) => i + 1), 0], +el.dataset.per || 1);
+    case 'print-one': return printStickers([t], 1);
+    case 'add-item': return openNewItem();
+    case 'ni-save': return saveNewItem();
+    case 'op-add': return openOperator(null);
+    case 'op-edit': return openOperator(el.dataset.id);
+    case 'op-save': return saveOperator(el.dataset.id || null);
+    case 'op-active': { const r = await op(() => api(`/api/operators/${el.dataset.id}`, { method: 'PUT', body: { active: el.dataset.on === '1' } })); if (r) { closeModal(); toast(el.dataset.on === '1' ? 'Operator turned back on' : 'Operator removed · logged out'); await loadOps(); render(); } return; }
+    case 'set-toggle': { const r = await op(() => api('/api/settings', { method: 'PUT', body: { key: el.dataset.key, value: el.checked } })); if (r) toast('Saved'); return; }
   }
 });
 // Search and cash box update only their own part of the page (keeps typing smooth).
 document.addEventListener('input', e => {
   if (e.target.id === 'search') { posQ = e.target.value; const box = $('#items'); if (box) box.innerHTML = itemsHTML(+parts()[1]); document.querySelectorAll('.cats button').forEach(b => b.classList.toggle('on', !posQ && b.dataset.cat === posCat)); }
   else if (e.target.id === 'cash') updateChange();
+  else if (['ni-packs', 'ni-size', 'ni-pprice', 'ni-price', 'ni-unit'].includes(e.target.id)) newItemSum();
+  else if (e.target.id === 'm-note') orderNote = e.target.value;
+  else if (e.target.id === 'sp-cash' || e.target.id === 'sp-upi') splitCheck(e.target.id);
+  else if (e.target.id === 'cr-cash' || e.target.id === 'cr-upi') creditCheck();
+  else if (e.target.id === 'cr-mobile' || e.target.id === 'cr-name') { creditCheck(); custLookup(); }
   else if (e.target.id === 'stk-search') { stockQ = e.target.value; render(); }
-  else if (['stk-packs', 'stk-loose', 'stk-bill'].includes(e.target.id)) stockInTotal();
+  else if (['stk-packs', 'stk-loose', 'stk-size', 'stk-pprice'].includes(e.target.id)) stockInTotal();
+  else if (e.target.id === 'stk-bill') { e.target.dataset.typed = e.target.value ? '1' : ''; stockInTotal(); }
   else if (e.target.id === 'stk-actual') countDiff();
   else if (e.target.id === 'cl-cash' || e.target.id === 'cl-float') closeDiff();
   else if (e.target.id === 'op-cash') $('#op-go').disabled = !e.target.value.replace(/\D/g, '');
@@ -1156,7 +1426,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Enter' && ['stk-actua
   if (e.key === 'Enter' && e.target.id?.startsWith('ie-') && $('#save-item') && !$('#save-item').disabled) $('#save-item').click();
   if (e.key === 'Enter' && e.target.id === 'op-cash' && !$('#op-go').disabled) $('#op-go').click();
   if (e.key === 'Enter' && e.target.id === 'cl-cash' && !$('#cl-go').disabled) $('#cl-go').click();
-  if (e.key === 'Enter' && e.target.id === 'cash' && !$('#cash-done').disabled) $('#cash-done').click(); if (e.key === 'Escape' && $('#modal').innerHTML) closeModal(); });
+  if (e.key === 'Enter' && ['cash', 'sp-cash', 'sp-upi'].includes(e.target.id) && $('#pay-go') && !$('#pay-go').disabled) $('#pay-go').click(); if (e.key === 'Escape' && $('#modal').innerHTML) closeModal(); });
 // Edits are kept on screen until the Save button is pressed.
 document.addEventListener('input', e => {
   const g = e.target.dataset?.dirty; if (!g) return;
@@ -1187,6 +1457,81 @@ async function saveStk() {
   if (!r) { btn.disabled = false; btn.textContent = 'Save'; return; }
   await loadStock(); stkItem = stkFind(stkItem.id) || stkItem;
   savedState('stk'); toast('Stock settings saved');
+}
+
+/* ---------------- new product, with packet-based stock (owner) ---------------- */
+function openNewItem() {
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left wide" role="dialog" aria-label="Add product">
+    <h1>Add product</h1>
+    <div class="grid2">
+      <div class="field"><label for="ni-name">Product name</label><input id="ni-name" maxlength="60" placeholder="e.g. Good Day biscuit"></div>
+      <div class="field"><label for="ni-cat">Category</label><select id="ni-cat">${S.cats.map(c => `<option value="${c.id}">${c.name}</option>`).join('')}</select></div>
+      <div class="field"><label for="ni-price">Selling price per piece (₹)</label><input id="ni-price" inputmode="numeric" placeholder="5"></div>
+      <div class="field"><label>Stock</label><label class="qr-row" style="margin:6px 0 0"><input type="checkbox" class="switch" id="ni-track" checked><span>Track stock (bought in packets)</span></label></div>
+    </div>
+    <div id="ni-stock">
+      <h2>Purchase</h2>
+      <div class="grid2">
+        <div class="field"><label for="ni-packname">Purchase unit</label><input id="ni-packname" maxlength="20" value="packet" placeholder="packet, box, crate…"></div>
+        <div class="field"><label for="ni-unit">Sold as</label><input id="ni-unit" maxlength="20" value="pcs" placeholder="pcs, bottles…"></div>
+        <div class="field"><label for="ni-packs">Packets purchased</label><input id="ni-packs" inputmode="numeric" placeholder="2"></div>
+        <div class="field"><label for="ni-size">Pieces per packet</label><input id="ni-size" inputmode="numeric" placeholder="20"></div>
+        <div class="field"><label for="ni-pprice">Purchase price per packet (₹)</label><input id="ni-pprice" inputmode="decimal" placeholder="80"></div>
+        <div class="field"><label for="ni-low">Alert me when stock is below</label><input id="ni-low" inputmode="numeric" placeholder="10"></div>
+      </div>
+      <div class="change ok" id="ni-sum"><span>Total pieces</span><b>0</b></div>
+    </div>
+    <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="ni-go" data-act="ni-save">Add product</button></div>
+  </div></div>`;
+  $('#ni-track').addEventListener('change', e => { $('#ni-stock').style.display = e.target.checked ? '' : 'none'; });
+  $('#ni-name').focus();
+}
+function newItemSum() {
+  const packs = numVal('ni-packs'), size = numVal('ni-size'), pp = parseFloat($('#ni-pprice').value || ''), price = numVal('ni-price');
+  const total = packs * size, unit = $('#ni-unit').value.trim() || 'pcs';
+  const per = pp > 0 && size ? Math.round(pp / size * 100) / 100 : null;
+  $('#ni-sum').innerHTML = `<span>${packs} × ${size} = total stock</span><b>${total} ${esc(unit)}${per ? ` <small class="sub">· costs ${rs(per)}/pc${price ? `, sells ${rs(price)} → profit ${rs(Math.round((price - per) * 100) / 100)}/pc` : ''}</small>` : ''}</b>`;
+}
+async function saveNewItem() {
+  const name = $('#ni-name').value.trim(), price = numVal('ni-price'), cat = $('#ni-cat').value;
+  if (!name) { $('#ni-name').focus(); return toast('Enter the product name'); }
+  if (!(price > 0)) { $('#ni-price').focus(); return toast('Enter the selling price'); }
+  const body = { name, cat, price };
+  if ($('#ni-track').checked) {
+    const packs = numVal('ni-packs'), size = numVal('ni-size');
+    if (packs && !size) { $('#ni-size').focus(); return toast('Enter pieces per packet'); }
+    body.stock = { track: true, packName: $('#ni-packname').value.trim(), unit: $('#ni-unit').value.trim() || 'pcs', packs, packSize: size, packPrice: $('#ni-pprice').value.trim(), lowAt: $('#ni-low').value.trim() === '' ? 5 : numVal('ni-low') };
+  }
+  $('#ni-go').disabled = true;
+  const r = await op(() => api('/api/items', { method: 'POST', body }));
+  if (!r) { $('#ni-go').disabled = false; return; }
+  closeModal(); toast(`${name} added${body.stock?.packs ? ` · ${body.stock.packs * body.stock.packSize} in stock` : ''}`);
+  if (parts()[0] === 'stock') { await loadStock(); render(); }
+}
+
+/* ---------------- operators (owner) ---------------- */
+function openOperator(id) {
+  const o = id ? OPS.find(x => x.id === id) : { name: '', pin: '', canCollectCredit: true, active: true };
+  if (!o) return;
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left" role="dialog" aria-label="Operator">
+    <h1>${id ? 'Edit operator' : 'Add operator'}</h1>
+    <div class="grid2">
+      <div class="field"><label for="op-name">Name</label><input id="op-name" maxlength="40" value="${esc(o.name)}" placeholder="e.g. Ravi"></div>
+      <div class="field"><label for="op-pin">4-digit PIN</label><input id="op-pin" inputmode="numeric" maxlength="4" value="${esc(o.pin)}" placeholder="0000"></div>
+    </div>
+    <label class="qr-row"><input type="checkbox" class="switch" id="op-credit" ${o.canCollectCredit ? 'checked' : ''}><span>Can take credit payments</span></label>
+    <div class="row" style="margin-top:8px"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" data-act="op-save" ${id ? `data-id="${id}"` : ''}>Save</button></div>
+    ${id ? (o.active ? `<button class="btn danger-ghost block" style="margin-top:14px" data-act="op-active" data-id="${id}" data-on="0">${ico('trash', 16)} Remove operator (logs them out)</button>` : `<button class="btn ghost block" style="margin-top:14px" data-act="op-active" data-id="${id}" data-on="1">Turn back on</button>`) : ''}
+  </div></div>`;
+  $('#op-name').focus();
+}
+async function saveOperator(id) {
+  const body = { name: $('#op-name').value.trim(), pin: $('#op-pin').value.trim(), canCollectCredit: $('#op-credit').checked };
+  if (!body.name) return toast('Enter the name');
+  if (!/^\d{4}$/.test(body.pin)) return toast('PIN must be 4 digits');
+  const r = await op(() => api(id ? `/api/operators/${id}` : '/api/operators', { method: id ? 'PUT' : 'POST', body }));
+  if (!r) return;
+  closeModal(); toast('Operator saved'); await loadOps(); render();
 }
 
 /* ---------------- edit / delete a menu item (owner) ---------------- */
@@ -1235,6 +1580,158 @@ async function deleteItem(id) {
   if (parts()[0] === 'stock') { await loadStock(); render(); }
 }
 
+/* ---------------- credit (udhaar) ---------------- */
+// Owner: totals, filters, full history. Staff: the list, and taking payments if allowed.
+let CR = null, crQ = { status: 'open', period: 'all', from: '', to: '', q: '' }, crTimer = null, COLLECT = null, collectBusy = false;
+const CR_STATUS = { pending: 'Pending', partial: 'Partly paid', paid: 'Fully paid' };
+async function loadCredit() {
+  const q = new URLSearchParams({ status: crQ.status, period: crQ.period, q: crQ.q, ...(crQ.period === 'custom' ? { from: crQ.from, to: crQ.to } : {}) });
+  try { CR = await api('/api/credit?' + q); } catch (e) { toast(e.message); CR = CR || { credits: [], canCollect: false }; }
+}
+function reloadCredit() { loadCredit().then(() => { if (parts()[0] === 'credit') { const box = $('#cr-list'); if (box && !$('#modal').innerHTML) render(); } }); }
+const itemsLine = lines => (lines || []).map(l => `${l.qty} × ${esc(l.name)}`).join(', ');
+const dateTime = ts => new Date(ts).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) + ', ' + timeStr(new Date(ts));
+function viewCredit() {
+  if (!CR) { if (!viewCredit.loading) { viewCredit.loading = true; loadCredit().then(() => { viewCredit.loading = false; render(); }); } return `<div class="page-head"><h1>Credit</h1></div><p class="sub">Loading…</p>`; }
+  const x = CR.summary;
+  const chip = (k, v, label) => `<button data-act="cr-filter" data-k="${k}" data-v="${v}" class="${crQ[k] === v ? 'on' : ''}">${label}</button>`;
+  return `
+    <div class="page-head">
+      <div><h1>Credit <span class="sub" style="font-size:16px">· udhaar</span></h1><div class="sub">Bills customers will pay later. Overdue after ${CR.dueDays} days.</div></div>
+      <div class="head-r"><button class="btn" data-act="cust-new">${ico('user', 16)} Add customer</button></div>
+    </div>
+    ${x ? `<div class="kpis">
+      <div class="kpi danger"><div class="ico">${ico('book')}</div><div><div class="k">Total outstanding</div><b>${rs(x.outstanding)} <small>· ${x.openBills} bill${x.openBills === 1 ? '' : 's'}</small></b></div></div>
+      <div class="kpi brand"><div class="ico">${ico('cash')}</div><div><div class="k">Collected today</div><b>${rs(x.collectedToday)}${x.collectedToday ? ` <small>· cash ${rs(x.collectedTodayCash)} · UPI ${rs(x.collectedTodayUpi)}</small>` : ''}</b></div></div>
+      <div class="kpi"><div class="ico">${ico('user')}</div><div><div class="k">Customers with pending credit</div><b>${x.customers}</b></div></div>
+      <div class="kpi ${x.overdue ? 'hot' : ''}"><div class="ico">${ico('clock')}</div><div><div class="k">Overdue (${CR.dueDays}+ days)</div><b>${rs(x.overdue)} <small>· ${x.overdueBills}</small></b></div></div>
+    </div>` : ''}
+    <div class="cr-filters">
+      <div class="cats wrap">${chip('status', 'open', 'Not paid yet')}${chip('status', 'pending', 'Pending')}${chip('status', 'partial', 'Partly paid')}${chip('status', 'paid', 'Fully paid')}${chip('status', 'overdue', 'Overdue')}${chip('status', 'all', 'All')}</div>
+      <div class="cats wrap">${chip('period', 'all', 'Any date')}${chip('period', 'today', 'Today')}${chip('period', 'week', 'Last 7 days')}${chip('period', 'month', 'Last 30 days')}${chip('period', 'custom', 'Custom')}
+        ${crQ.period === 'custom' ? `<span class="rep-dates">${ico('calendar', 16)}<input type="date" id="cr-from" value="${esc(crQ.from)}"><span>to</span><input type="date" id="cr-to" value="${esc(crQ.to)}"><button class="btn gold small" data-act="cr-range">Show</button></span>` : ''}</div>
+      <label class="search">${ico('search', 18)}<input id="cr-search" type="search" placeholder="Search name, mobile or bill #" value="${esc(crQ.q)}" autocomplete="off" aria-label="Search credit"></label>
+    </div>
+    ${x && x.range ? `<p class="sub">In these days: given ${rs(x.range.given)} (${x.range.givenBills} bills) · collected ${rs(x.range.collected)} (cash ${rs(x.range.cash)}, UPI ${rs(x.range.upi)})</p>` : ''}
+    <div id="cr-list">${creditRows(CR.credits)}</div>`;
+}
+function creditRows(list) {
+  if (!list.length) return `<div class="panel sub" style="text-align:center">No credit bills here.</div>`;
+  return `<div class="tbl-wrap"><table class="list grid-tbl credit-tbl"><thead><tr><th>Customer</th><th>Bill</th><th>Items</th><th>Date & time</th><th>By</th><th class="r">Total</th><th class="r">Paid</th><th class="r">Balance</th><th>Status</th><th></th></tr></thead><tbody>
+    ${list.map(c => `<tr class="${c.overdue ? 'overdue' : ''}">
+      <td><button class="link" data-act="cust-open" data-id="${c.customerId}"><b>${esc(c.name)}</b></button><div class="sub">${c.mobile ? esc(c.mobile) : 'no mobile'}</div></td>
+      <td><button class="link" data-act="cr-open" data-id="${c.id}">${c.billNo ? '#' + c.billNo : 'view'}</button><div class="sub">${tname(c.table)}</div></td>
+      <td class="items">${itemsLine(c.lines)}</td>
+      <td>${dateTime(c.at)}</td>
+      <td>${esc(whoName(c))}</td>
+      <td class="r">${rs(c.total)}</td><td class="r">${rs(c.paid)}</td><td class="r"><b>${rs(c.balance)}</b></td>
+      <td><span class="chip st-${c.status}">${CR_STATUS[c.status]}</span>${c.overdue ? ' <span class="chip st-overdue">Overdue</span>' : ''}</td>
+      <td>${c.balance > 0 && CR.canCollect ? `<button class="btn gold small" data-act="cr-collect" data-id="${c.id}">Collect</button>` : ''}</td>
+    </tr>`).join('')}</tbody></table></div>`;
+}
+// One credit bill: items, all payments, and a Collect button.
+async function openCreditDetail(id) {
+  let r; try { r = await api('/api/credit/' + id); } catch (e) { return toast(e.message); }
+  const c = r.credit;
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left wide" role="dialog" aria-label="Credit bill">
+    <div class="day-head">${ico('book', 24)}<div><h1>${esc(c.name)} · ${c.billNo ? 'Bill #' + c.billNo : 'Credit'}</h1><div class="sub">${c.mobile ? esc(c.mobile) + ' · ' : ''}${dateTime(c.at)} · ${tname(c.table)} · by ${esc(whoName(c))}</div></div></div>
+    <table class="list">${c.lines.map(l => `<tr><td>${l.qty} × ${esc(l.name)}</td><td class="r">${rs(l.price * l.qty)}</td></tr>`).join('')}
+      <tr class="tot"><td>Total</td><td class="r">${rs(c.total)}</td></tr><tr><td>Paid</td><td class="r">${rs(c.paid)}</td></tr><tr class="tot"><td>Balance</td><td class="r">${rs(c.balance)}</td></tr></table>
+    <p><span class="chip st-${c.status}">${CR_STATUS[c.status]}</span>${c.overdue ? ' <span class="chip st-overdue">Overdue</span>' : ''}</p>
+    <h2>Payment history</h2>
+    ${r.payments.length ? payHistory(r.payments) : '<p class="sub">No payments yet.</p>'}
+    <div class="row" style="margin-top:14px"><button class="btn ghost" data-act="close-modal">Close</button>${c.balance > 0 && CR?.canCollect !== false ? `<button class="btn gold" data-act="cr-collect" data-id="${c.id}">Collect payment</button>` : ''}</div>
+  </div></div>`;
+}
+const payHistory = pays => `<table class="list">${pays.map(p => `<tr><td>${dateTime(p.at)}<div class="sub">${p.kind === 'sale' ? 'Paid when the bill was made' : 'Credit payment'}${p.billNo ? ' · bill #' + p.billNo : ''} · by ${esc(whoName(p))}</div></td><td class="r"><b>${rs(p.amount)}</b><div class="sub">${[p.cash ? 'cash ' + rs(p.cash) : '', p.upi ? 'UPI ' + rs(p.upi) : ''].filter(Boolean).join(' + ')}</div></td></tr>`).join('')}</table>`;
+// A customer: everything they owe, all bills and payments. Collect pays the oldest bills first.
+async function openCustomer(id) {
+  let r; try { r = await api('/api/customers/' + id); } catch (e) { return toast(e.message); }
+  const c = r.customer;
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left wide" role="dialog" aria-label="Customer">
+    <div class="day-head">${ico('user', 24)}<div><h1>${esc(c.name)}</h1><div class="sub">${c.mobile ? esc(c.mobile) : 'No mobile saved'} · ${r.credits.length} credit bill${r.credits.length === 1 ? '' : 's'}</div></div></div>
+    <div class="change ${r.balance ? 'short' : 'ok'}"><span>Pending now</span><b>${rs(r.balance)}</b></div>
+    ${r.balance && r.canCollect ? `<button class="btn gold block" data-act="cust-collect" data-id="${c.id}" style="margin-bottom:14px">Collect payment (oldest bills first)</button>` : ''}
+    <h2>Credit bills</h2>
+    ${r.credits.length ? `<table class="list">${r.credits.map(x => `<tr><td><button class="link" data-act="cr-open" data-id="${x.id}">${x.billNo ? '#' + x.billNo : 'bill'}</button> · ${dateTime(x.at)}<div class="sub">${itemsLine(x.lines)}</div></td><td class="r">${rs(x.total)}<div class="sub">${x.balance ? 'owes ' + rs(x.balance) : 'paid ✓'}</div></td></tr>`).join('')}</table>` : '<p class="sub">No credit bills.</p>'}
+    <h2>Payments</h2>
+    ${r.payments.length ? payHistory(r.payments) : '<p class="sub">No payments yet.</p>'}
+    <button class="btn ghost block" data-act="close-modal" style="margin-top:14px">Close</button>
+  </div></div>`;
+  COLLECT = { customerId: c.id, name: c.name, owed: r.balance };
+}
+function openCollect(target) {
+  // target: { creditId?, customerId, name, owed, billNo? }
+  COLLECT = { ...target, key: newKey() };
+  const T2 = COLLECT;
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left" role="dialog" aria-label="Collect credit">
+    <div class="day-head">${ico('cash', 24)}<div><h1>Collect from ${esc(T2.name)}</h1><div class="sub">${T2.creditId ? `Bill #${T2.billNo ?? ''} · ` : 'Oldest bills first · '}pending ${rs(T2.owed)}</div></div></div>
+    <div class="grid2">
+      <div class="field"><label for="co-cash">Cash ₹</label><input id="co-cash" class="amt-in" inputmode="numeric" placeholder="0" autocomplete="off"></div>
+      <div class="field"><label for="co-upi">UPI ₹</label><input id="co-upi" class="amt-in" inputmode="numeric" placeholder="0" autocomplete="off"></div>
+    </div>
+    <div class="quick"><button data-act="co-full" data-m="cash">Full ${rs(T2.owed)} cash</button><button data-act="co-full" data-m="upi">Full ${rs(T2.owed)} UPI</button></div>
+    <div class="change" id="co-check"><span>Receiving</span><b>${rs(0)}</b></div>
+    <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" id="co-go" data-act="co-go" disabled>Record payment</button></div>
+  </div></div>`;
+  $('#co-cash').focus();
+}
+function collectCheck() {
+  const cash = numVal('co-cash'), upi = numVal('co-upi'), amt = cash + upi, left = COLLECT.owed - amt, box = $('#co-check');
+  box.className = 'change ' + (amt > COLLECT.owed ? 'short' : amt ? 'ok' : '');
+  box.innerHTML = amt > COLLECT.owed ? `<span>Too much</span><b>Only ${rs(COLLECT.owed)} is pending</b>` : amt ? `<span>Receiving ${rs(amt)}</span><b>${left ? rs(left) + ' still pending' : 'Fully paid ✓'}</b>` : `<span>Receiving</span><b>${rs(0)}</b>`;
+  $('#co-go').disabled = !(amt > 0 && amt <= COLLECT.owed);
+}
+async function collectGo() {
+  if (collectBusy || !COLLECT) return;
+  const body = { customerId: COLLECT.customerId, cash: numVal('co-cash'), upi: numVal('co-upi'), key: COLLECT.key };
+  if (COLLECT.creditId) body.creditId = COLLECT.creditId;
+  if (!confirm(`Record ${rs(body.cash + body.upi)} received from ${COLLECT.name}${body.cash && body.upi ? ` (cash ${rs(body.cash)} + UPI ${rs(body.upi)})` : body.cash ? ' in cash' : ' by UPI'}?`)) return;
+  collectBusy = true; $('#co-go').disabled = true; $('#co-go').textContent = 'Saving…';
+  const r = await op(() => api('/api/credit/collect', { method: 'POST', body }));
+  collectBusy = false;
+  if (!r) { if ($('#co-go')) { $('#co-go').textContent = 'Record payment'; collectCheck(); } return; }
+  closeModal(); COLLECT = null;
+  toast(r.duplicate ? 'Already recorded' : `${rs(r.amount)} received · ${r.balance ? rs(r.balance) + ' still pending' : 'fully paid ✓'}`);
+  await loadCredit(); render();
+}
+function openNewCustomer() {
+  $('#modal').innerHTML = `<div class="overlay" data-act="close-modal"><div class="sheet left" role="dialog" aria-label="Add customer">
+    <h1>Add customer</h1><p class="sub">Save a regular customer once; pick them at checkout. The mobile number keeps people with the same name apart.</p>
+    <div class="grid2"><div class="field"><label for="nc-name">Name</label><input id="nc-name" maxlength="60"></div><div class="field"><label for="nc-mobile">Mobile (optional)</label><input id="nc-mobile" inputmode="tel" maxlength="14"></div></div>
+    <div class="row"><button class="btn ghost" data-act="close-modal">Cancel</button><button class="btn gold" data-act="cust-save">Save customer</button></div>
+  </div></div>`;
+  $('#nc-name').focus();
+}
+async function crAction(a, el) {
+  switch (a) {
+    case 'cr-filter': crQ[el.dataset.k] = el.dataset.v; if (el.dataset.k === 'period' && el.dataset.v === 'custom' && !crQ.from) { crQ.to = dayKey(); crQ.from = shiftDay(crQ.to, -6); } await loadCredit(); return render();
+    case 'cr-range': crQ.from = $('#cr-from').value; crQ.to = $('#cr-to').value; if (!crQ.from || !crQ.to) return toast('Pick both dates'); await loadCredit(); return render();
+    case 'cr-open': return openCreditDetail(el.dataset.id);
+    case 'cust-open': return openCustomer(el.dataset.id);
+    case 'cr-collect': { const c = CR?.credits.find(x => x.id === el.dataset.id) || (await api('/api/credit/' + el.dataset.id).catch(() => null))?.credit; if (!c) return; return openCollect({ creditId: c.id, customerId: c.customerId, name: c.name, owed: c.balance, billNo: c.billNo }); }
+    case 'cust-collect': return openCollect({ customerId: COLLECT.customerId, name: COLLECT.name, owed: COLLECT.owed });
+    case 'co-full': $('#co-cash').value = el.dataset.m === 'cash' ? COLLECT.owed : ''; $('#co-upi').value = el.dataset.m === 'upi' ? COLLECT.owed : ''; return collectCheck();
+    case 'co-go': return collectGo();
+    case 'cust-new': return openNewCustomer();
+    case 'cust-save': {
+      const name = $('#nc-name').value.trim(), mobile = $('#nc-mobile').value.trim();
+      if (!name) return toast('Enter the name');
+      const r = await op(() => api('/api/customers', { method: 'POST', body: { name, mobile } }));
+      if (r) { closeModal(); toast(`${name} saved`); }
+      return;
+    }
+  }
+}
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-act]'); if (!el) return;
+  if (/^(cr-|cust-new|cust-save|cust-open|cust-collect|co-)/.test(el.dataset.act)) crAction(el.dataset.act, el);
+});
+document.addEventListener('input', e => {
+  if (e.target.id === 'co-cash' || e.target.id === 'co-upi') collectCheck();
+  if (e.target.id === 'cr-search') { crQ.q = e.target.value; clearTimeout(crTimer); crTimer = setTimeout(async () => { await loadCredit(); const box = $('#cr-list'); if (box) box.innerHTML = creditRows(CR.credits); }, 250); }
+});
+
 /* ---------------- clock, timers, 10 PM reminder ---------------- */
 let snoozeUntil = 0;
 setInterval(() => {
@@ -1253,3 +1750,7 @@ setInterval(() => {
 /* ---------------- start ---------------- */
 render();
 if (token && parts()[0] !== 'menu') { refresh().then(() => { if (token) connectEvents(); }); }
+// Report date picker: jump straight to a day (or the period ending that day).
+document.addEventListener('change', e => {
+  if (e.target.id === 'rep-day' && e.target.value) { RQ.day = e.target.value; reloadReport(); }
+});

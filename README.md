@@ -25,8 +25,12 @@ On first start the server fills the menu and creates the settings. Default PINs
 come from `OWNER_PIN` / `STAFF_PIN` in `.env` (`1234` / `0000` if not set); change
 them in **Settings**.
 
-- **Owner:** tables, billing, today's report, QR stickers, settings
-- **Staff:** tables and billing only
+- **Owner:** everything — tables, billing, credit, stock, reports, cash closing, QR stickers, operators, settings
+- **Staff / operators:** tables, billing (cash, UPI, split, credit), QR orders, the Credit list and — if allowed — taking credit payments.
+  Owner-only routes are enforced on the server, not just hidden in the app.
+
+Operators: in **Settings → Operators** the owner gives each person their own 4-digit PIN. Bills,
+credit and stock changes then show who did them. The shared staff PIN keeps working as “Staff”.
 
 ## Screens
 
@@ -34,10 +38,13 @@ them in **Settings**.
 |---|---|---|
 | `#/` | Owner / staff | 12 tables + Parcel, incoming QR orders (with sound) |
 | `#/table/5` | Owner / staff | Add items, settle bill with UPI QR (amount pre-filled) |
-| `#/menu/5` | Customer | QR menu for table 5, English / Telugu, "Send to counter" |
-| `#/report` | Owner | Today's totals and the WhatsApp report |
-| `#/qr` | Owner | Printable QR stickers for every table |
-| `#/settings` | Owner | UPI ID, WhatsApp number, PINs, prices, demo data |
+| `#/menu/5` | Customer | QR menu for table 5, English / Telugu, "Send to Kitchen" |
+| `#/menu/5/order/<ref>` | Customer | Order confirmation: number, items, prices, total, live status (read from the saved order) |
+| `#/credit` | Owner / staff | Credit (udhaar): outstanding, filters, collect full/part payments, customer history |
+| `#/stock` | Owner | Stock in packets, purchases, adjustment history |
+| `#/report` | Owner | Sales for a day / 7 / 30 days / any date range, cash-UPI-split-credit, cash closing history |
+| `#/qr` | Owner | QR stickers: print all (1 or 4 per A4 page) or one table |
+| `#/settings` | Owner | UPI ID, WhatsApp number, PINs, operators, credit settings, products |
 
 ## MongoDB collections
 
@@ -46,7 +53,13 @@ them in **Settings**.
 | `items` | Menu items and prices |
 | `tables` | Open bills, one document per table (`_id` = table number, 0 = parcel) |
 | `orders` | QR orders waiting for the counter |
-| `sales` | Settled bills, with a `day` field (`YYYY-MM-DD`, cafe time) for reports |
+| `sales` | Settled bills, with a `day` field (`YYYY-MM-DD`, cafe time) for reports. `method` Cash / UPI / Split / Credit with separate `cash`, `upi`, `credit` amounts (old bills: `method` + `total` only), `billNo`, `key` (no double saves) |
+| `qr_orders` | Every customer QR order kept for the confirmation page: number, items with prices, note, status (sent / accepted / rejected) |
+| `customers` | Credit customers: name, mobile (unique when given; same names are never merged) |
+| `credits` | One per bill on credit: items, total, paid, balance, status pending / partial / paid |
+| `credit_payments` | Every payment against credit (cash / UPI amounts, who, when). Nothing is ever deleted |
+| `operators` | Named staff logins (name, PIN, may take credit payments) |
+| `counters` | Bill numbers and QR order numbers |
 | `settings` | UPI ID, WhatsApp number, PINs |
 | `sessions` | Login tokens (expire after 30 days) |
 | `attempts` | Wrong PIN tries, for the 5-minute lockout |
@@ -55,6 +68,28 @@ them in **Settings**.
 | `openings` | Each Open cafe: morning cash in the drawer, who, when |
 | `closings` | Each Close cafe: cash counted, expected, difference, note, who |
 | `stock_moves` | Every stock change: delivery, sale, shelf count, removal |
+
+## Money and safety
+
+- Amounts are whole rupees stored as integers (all prices are whole rupees); the server rejects
+  fractions, negatives and overpayment. Split must add up to the bill exactly; anything paid later
+  goes through Credit.
+- Settling a bill (sale + payment + credit record + stock deduction) runs in one MongoDB
+  transaction (Atlas). The table is taken atomically, and every payment carries a one-time key, so
+  a double tap or network retry never saves twice or deducts stock twice.
+- Staff cannot bill more than the stock on hand (items being tracked); the owner can override.
+- Demo data, "clear all bills" and the test notification exist only with `ENABLE_DEV_TOOLS=1`
+  (never set it on the live site).
+
+## Before every deploy: back up
+
+```bash
+MONGODB_URI="mongodb+srv://…" MONGODB_DB=palleturi node scripts/backup.js
+```
+
+Writes every collection to `backups/` (read-only on the database). Schema changes in this app are
+additive only (new collections, new fields, new indexes on new fields), and are applied
+automatically on first start.
 
 ## Going live (Vercel + MongoDB Atlas)
 
@@ -93,8 +128,8 @@ amount counted at closing.
 
 **Morning — Open cafe** (banner on Tables): asks how much cash is in the drawer and
 notifies the owner. **Night — Close cafe**: shows open tables / QR orders, shows the
-morning cash, asks only for the cash in the drawer now (expected = morning cash + cash
-sales), then records the closing and sends the day report:
+morning cash, asks only for the cash in the drawer now (expected = morning cash + cash part of
+bills + cash collected against credit; UPI never counts), then records the closing and sends the day report:
 the owner’s phone is notified automatically, and the WhatsApp report opens with one
 tap (fully automatic if the WhatsApp Cloud API is configured). The owner sees expected
 cash and the difference live; staff count blind. At 10 PM the owner app reminds to close.
