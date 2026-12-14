@@ -664,6 +664,10 @@ async function refresh() {
     if (parts()[0] === 'report' && role === 'owner') await loadReport();
     if (parts()[0] === 'stock' && role === 'owner') await loadStock();
     if (parts()[0] === 'credit') await loadCredit();
+    // Prefetch secondary tabs in the background so tab switches are instant.
+    if (!CR) loadCredit().then(() => { if (parts()[0] === 'credit' && !$('#modal').innerHTML) render(); });
+    if (role === 'owner' && !STK) loadStock().then(() => { if (parts()[0] === 'stock' && !$('#modal').innerHTML) render(); });
+    if (role === 'owner' && OPS === null) loadOps();
     // Don't redraw over a modal or over edits that are not saved yet.
     if (!$('#modal').innerHTML && !document.querySelector('button[id^="save-"]:not(:disabled)')) render();
   } catch (e) { if (token && (!e.network || navigator.onLine === false)) toast(e.message); }
@@ -699,8 +703,8 @@ function parts() { return (location.hash.slice(1) || '/').split('/').filter(Bool
 window.addEventListener('hashchange', () => {
   window.scrollTo(0, 0); posQ = '';
   if (parts()[0] === 'stock' && role === 'owner') loadStock().then(render);
-  if (parts()[0] === 'credit' && token) { CR = null; loadCredit().then(render); }
-  if (parts()[0] === 'report' && role === 'owner') { R = null; reloadReport(); return; }
+  if (parts()[0] === 'credit' && token) loadCredit().then(render);
+  if (parts()[0] === 'report' && role === 'owner') { loadReport().then(render); }
   render();
 });
 
@@ -780,7 +784,7 @@ async function pressPin(k) {
 }
 function logout(expired) {
   if (!expired && token) api('/api/logout', { method: 'POST' }).catch(() => {});
-  token = null; role = null; S = null; R = null;
+  token = null; role = null; S = null; R = null; CR = null; STK = null; OPS = null; INS = null; CLS = null;
   try { localStorage.removeItem('palleturi.token'); } catch (e) {}
   clearInterval(pollTimer); pollTimer = null; stopOrderAlarm(); silencedOrders.clear();
   location.hash = '#/'; render();

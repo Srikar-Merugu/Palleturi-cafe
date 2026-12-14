@@ -54,26 +54,28 @@ async function setup() {
     const h = await db.admin().command({ hello: 1 });
     txnOK = process.env.DISABLE_TRANSACTIONS !== '1' && Boolean(h.setName || h.msg === 'isdbgrid');
   } catch (e) { txnOK = false; }
-  await col('sessions').createIndex({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 });
-  await col('attempts').createIndex({ at: 1 }, { expireAfterSeconds: 5 * 60 });
-  await col('sales').createIndex({ day: 1 });
-  await col('orders').createIndex({ at: 1 });
-  await col('order_log').createIndex({ day: 1 });
-  await col('closings').createIndex({ day: 1, at: -1 });
-  await col('openings').createIndex({ day: 1, at: -1 });
-  await col('voids').createIndex({ day: 1, at: -1 });
-  await col('sales').createIndex({ key: 1 }, { unique: true, partialFilterExpression: { key: { $type: 'string' } } });
-  await col('qr_orders').createIndex({ ref: 1 }, { unique: true });
-  await col('qr_orders').createIndex({ key: 1 }, { unique: true, partialFilterExpression: { key: { $type: 'string' } } });
-  await col('qr_orders').createIndex({ day: 1 });
-  await creditApi.indexes();
-  await col('counters').updateOne({ _id: 'bill' }, { $setOnInsert: { seq: 0 } }, { upsert: true });
-  await col('counters').updateOne({ _id: 'qr' }, { $setOnInsert: { seq: 1000 } }, { upsert: true });
+  await Promise.all([
+    col('sessions').createIndex({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 }),
+    col('attempts').createIndex({ at: 1 }, { expireAfterSeconds: 5 * 60 }),
+    col('sales').createIndex({ day: 1 }),
+    col('orders').createIndex({ at: 1 }),
+    col('order_log').createIndex({ day: 1 }),
+    col('closings').createIndex({ day: 1, at: -1 }),
+    col('openings').createIndex({ day: 1, at: -1 }),
+    col('voids').createIndex({ day: 1, at: -1 }),
+    col('sales').createIndex({ key: 1 }, { unique: true, partialFilterExpression: { key: { $type: 'string' } } }),
+    col('qr_orders').createIndex({ ref: 1 }, { unique: true }),
+    col('qr_orders').createIndex({ key: 1 }, { unique: true, partialFilterExpression: { key: { $type: 'string' } } }),
+    col('qr_orders').createIndex({ day: 1 }),
+    creditApi.indexes(),
+    col('stock_moves').createIndex({ item: 1, at: -1 }),
+    col('stock_moves').createIndex({ at: -1 }),
+    col('stock_moves').createIndex({ ref: 1, item: 1, type: 1 }, { unique: true, partialFilterExpression: { type: { $in: ['sale', 'refund'] }, ref: { $type: 'string' } } }),
+    col('counters').updateOne({ _id: 'bill' }, { $setOnInsert: { seq: 0 } }, { upsert: true }),
+    col('counters').updateOne({ _id: 'qr' }, { $setOnInsert: { seq: 1000 } }, { upsert: true }),
+  ]);
   if (!(await col('items').countDocuments())) await col('items').insertMany(DEFAULT_ITEMS);
   await stockApi.migrate();
-  await col('stock_moves').createIndex({ item: 1, at: -1 });
-  await col('stock_moves').createIndex({ at: -1 });
-  await col('stock_moves').createIndex({ ref: 1, item: 1, type: 1 }, { unique: true, partialFilterExpression: { type: { $in: ['sale', 'refund'] }, ref: { $type: 'string' } } });
   await col('settings').updateOne(
     { _id: 'cafe' },
     { $setOnInsert: { upi: '', wa: '919398895450', ownerPin: process.env.OWNER_PIN || '1234', staffPin: process.env.STAFF_PIN || '0000', lastReport: '', lastAutoReport: '' } },
