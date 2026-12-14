@@ -1107,6 +1107,7 @@ function renderMenu(t) {
     return;
   }
   if (!(t >= 0 && t <= M.tableCount)) { $('#app').innerHTML = `<div class="c-done"><div><h1>Table not found</h1><p>Please scan the QR on your table again.</p></div></div>`; return; }
+  checkCustomerLaunch();
   let lastRef = null; try { lastRef = localStorage.getItem('palleturi.lastOrder.' + t); } catch (e) {}
   const tlabel = t === 0 ? L.parcel : `${L.table} ${t}`;
   const cats = M.cats.map(c => ({ ...c, items: M.items.filter(i => i.cat === c.id) })).filter(c => c.items.length);
@@ -1434,6 +1435,17 @@ function viewSettings() {
         <label class="qr-row"><input type="checkbox" class="switch" data-act="set-toggle" data-key="staffCollectCredit" ${st.staffCollectCredit ? 'checked' : ''}><span>Staff PIN can take credit payments</span></label>
         <div class="field"><label for="duedays">Credit is overdue after (days)</label><input id="duedays" data-set="creditDueDays" data-dirty="cafe" inputmode="numeric" maxlength="3" value="${st.creditDueDays}"></div>
         <div class="save-bar"><span class="sub" id="save-cafe-note2"></span><button class="btn gold small" data-act="save-cafe">Save</button></div>
+        <h2 style="margin-top:22px">Grand Opening & Ribbon-Cutting</h2>
+        <p class="sub" style="margin-top:-6px">Show a countdown and ribbon-cutting welcome on the customer QR menu before you open.</p>
+        <label class="qr-row"><input type="checkbox" class="switch" data-act="launch-toggle" ${st.launch?.enabled ? 'checked' : ''}><span>Enable Grand Opening countdown</span></label>
+        <div class="field"><label for="launch-at">Opening date & time</label><input id="launch-at" type="datetime-local" value="${st.launch?.launchAt ? new Date(st.launch.launchAt - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ''}"></div>
+        <div class="row" style="flex-wrap:wrap;gap:8px;margin-bottom:10px">
+          <button class="btn gold small" data-act="launch-demo">Preview / Demo Grand Opening</button>
+          <button class="btn small" data-act="launch-save">Save time</button>
+          <button class="btn small ghost" data-act="launch-go">Cut Ribbon / Go Live Now</button>
+          ${st.launch?.launched ? `<button class="btn small ghost" data-act="launch-reset">Reset</button>` : ''}
+        </div>
+        <p class="sub" style="margin:0">Status: <b>${!st.launch?.enabled ? 'Off (menu opens directly)' : st.launch?.launched ? 'Live (ribbon cut!)' : 'Countdown active on customer QR menu'}</b></p>
       </div>
       <div class="panel">
         <h2>Operators</h2>
@@ -1571,6 +1583,11 @@ document.addEventListener('click', async e => {
     case 'op-save': return saveOperator(el.dataset.id || null);
     case 'op-active': { const r = await op(() => api(`/api/operators/${el.dataset.id}`, { method: 'PUT', body: { active: el.dataset.on === '1' } })); if (r) { closeModal(); toast(el.dataset.on === '1' ? 'Operator turned back on' : 'Operator removed · logged out'); await loadOps(); render(); } return; }
     case 'set-toggle': { const r = await op(() => api('/api/settings', { method: 'PUT', body: { key: el.dataset.key, value: el.checked } })); if (r) toast('Saved'); return; }
+    case 'launch-demo': return openGrandOpening({ targetMs: Date.now() + 5000, demo: true });
+    case 'launch-toggle': { const r = await op(() => api('/api/settings', { method: 'PUT', body: { key: 'launch', value: { enabled: el.checked } } })); if (r) { S.settings.launch = r.launch; toast(el.checked ? 'Grand Opening countdown enabled' : 'Grand Opening countdown turned off'); render(); } return; }
+    case 'launch-save': { const v = $('#launch-at')?.value; const r = await op(() => api('/api/settings', { method: 'PUT', body: { key: 'launch', value: { launchAt: v ? new Date(v).getTime() : null } } })); if (r) { S.settings.launch = r.launch; toast('Opening date & time saved'); render(); } return; }
+    case 'launch-go': { const r = await op(() => api('/api/settings', { method: 'PUT', body: { key: 'launch', value: { enabled: true, launched: true } } })); if (r) { S.settings.launch = r.launch; toast('Ribbon cut! Website is live'); render(); } return; }
+    case 'launch-reset': { const r = await op(() => api('/api/settings', { method: 'PUT', body: { key: 'launch', value: { launched: false } } })); if (r) { S.settings.launch = r.launch; toast('Launch status reset'); render(); } return; }
   }
 });
 // Search and cash box update only their own part of the page (keeps typing smooth).
@@ -1942,6 +1959,133 @@ setInterval(() => {
   document.querySelectorAll('.clock').forEach(c => { c.textContent = timeStr(new Date()); });
   document.querySelectorAll('[data-since]').forEach(el => { const s = ago(+el.dataset.since); el.textContent = el.closest('.when') ? s + ' ago' : s; });
 }, 20000);
+
+/* ---------------- Grand Opening Countdown & Ribbon-Cutting ---------------- */
+let launchActive = false;
+function fireConfetti(canvas) {
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width = window.innerWidth, h = canvas.height = window.innerHeight;
+  const colors = ['#F5A91B', '#FFE08A', '#FFF1DC', '#D43F4A', '#4CC38A'];
+  const pieces = Array.from({ length: 85 }, () => ({
+    x: w * (0.2 + Math.random() * 0.6), y: h * 0.48,
+    vx: (Math.random() - 0.5) * 12, vy: -Math.random() * 13 - 3,
+    sz: 5 + Math.random() * 6, rot: Math.random() * 6, vr: (Math.random() - 0.5) * 0.25,
+    c: colors[Math.floor(Math.random() * colors.length)],
+  }));
+  let frames = 0;
+  function step() {
+    ctx.clearRect(0, 0, w, h);
+    for (const p of pieces) {
+      p.x += p.vx; p.y += p.vy; p.vy += 0.34; p.rot += p.vr;
+      ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+      ctx.fillStyle = p.c; ctx.fillRect(-p.sz / 2, -p.sz / 2, p.sz, p.sz * 0.6);
+      ctx.restore();
+    }
+    if (++frames < 130) requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+}
+
+function openGrandOpening({ targetMs, demo = false, immediateCut = false } = {}) {
+  if (launchActive || $('#launch-gate')) return;
+  launchActive = true;
+  const gate = document.createElement('div');
+  gate.id = 'launch-gate';
+  gate.className = 'launch-gate';
+  gate.innerHTML = `
+    <canvas class="launch-confetti" id="launch-confetti"></canvas>
+    <div class="launch-inner">
+      <div class="board launch-logo"><img src="assets/logo.png" alt="Palleturi Cafe"></div>
+      <div class="launch-tag">${demo ? 'Grand Opening Preview' : 'Grand Opening'}</div>
+      <h1 class="launch-title" id="launch-heading">Opening Soon</h1>
+      <div class="launch-timer" id="launch-timer">
+        <div class="launch-box"><b id="lt-d">00</b><span>Days</span></div>
+        <div class="launch-box"><b id="lt-h">00</b><span>Hours</span></div>
+        <div class="launch-box"><b id="lt-m">00</b><span>Mins</span></div>
+        <div class="launch-box"><b id="lt-s">00</b><span>Secs</span></div>
+      </div>
+      <div class="ribbon-wrap" id="ribbon-wrap">
+        <div class="ribbon-half left"></div>
+        <div class="ribbon-half right"></div>
+        <div class="ribbon-knot" aria-hidden="true">✂️</div>
+      </div>
+      <div class="launch-welcome" id="launch-welcome">
+        <h2>Welcome to Palleturi Cafe</h2>
+        <p class="sub" style="color:rgba(255,241,220,.85);margin:0">We are now open! Enjoy fresh chai, coffee &amp; snacks.</p>
+      </div>
+      ${demo ? `<div class="row" id="launch-demo-btns" style="margin-top:8px">
+        <button class="btn gold" id="launch-cut-now">Cut Ribbon Now</button>
+        <button class="btn ghost" id="launch-close-demo" style="color:#FFF1DC;border-color:rgba(255,241,220,.3)">Close Preview</button>
+      </div>` : ''}
+    </div>`;
+  document.body.appendChild(gate);
+
+  let cutDone = false, tickTimer = null, pollLTimer = null;
+  const pad = n => String(Math.max(0, n)).padStart(2, '0');
+  function cleanup() {
+    clearInterval(tickTimer); clearInterval(pollLTimer);
+    gate.classList.add('done');
+    setTimeout(() => { gate.remove(); launchActive = false; }, 750);
+  }
+  function triggerCut() {
+    if (cutDone) return;
+    cutDone = true;
+    clearInterval(tickTimer); clearInterval(pollLTimer);
+    if (!demo) { try { localStorage.setItem('palleturi.launchedSeen', '1'); } catch (e) {} }
+    $('#launch-heading').style.display = 'none';
+    $('#launch-timer').style.display = 'none';
+    if ($('#launch-demo-btns')) $('#launch-demo-btns').style.display = 'none';
+    $('#ribbon-wrap').classList.add('cut');
+    playOrderChime();
+    fireConfetti($('#launch-confetti'));
+    setTimeout(() => { $('#launch-welcome')?.classList.add('show'); }, 450);
+    setTimeout(cleanup, 3000);
+  }
+
+  if (demo) {
+    $('#launch-cut-now').onclick = triggerCut;
+    $('#launch-close-demo').onclick = cleanup;
+  }
+
+  if (immediateCut) { setTimeout(triggerCut, 350); return; }
+
+  function updateTick() {
+    const diff = Math.max(0, (targetMs || Date.now()) - Date.now());
+    const s = Math.floor(diff / 1000);
+    $('#lt-d').textContent = pad(Math.floor(s / 86400));
+    $('#lt-h').textContent = pad(Math.floor((s % 86400) / 3600));
+    $('#lt-m').textContent = pad(Math.floor((s % 3600) / 60));
+    $('#lt-s').textContent = pad(s % 60);
+    if (diff <= 0) triggerCut();
+  }
+  updateTick();
+  tickTimer = setInterval(updateTick, 250);
+
+  if (!demo) {
+    pollLTimer = setInterval(async () => {
+      try {
+        const l = await api('/api/launch');
+        if (!l.enabled || l.launched) triggerCut();
+      } catch (e) {}
+    }, 5000);
+  }
+}
+
+function checkCustomerLaunch() {
+  const l = M?.launch;
+  if (!l || !l.enabled) return;
+  let seen = false;
+  try { seen = localStorage.getItem('palleturi.launchedSeen') === '1'; } catch (e) {}
+  if (seen) return;
+  const skew = l.now ? l.now - Date.now() : 0;
+  const targetLocal = l.launchAt ? l.launchAt - skew : null;
+  if (l.launched || (targetLocal && Date.now() >= targetLocal)) {
+    openGrandOpening({ immediateCut: true });
+  } else if (targetLocal && Date.now() < targetLocal) {
+    openGrandOpening({ targetMs: targetLocal });
+  }
+}
 
 /* ---------------- start ---------------- */
 render();

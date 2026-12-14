@@ -169,9 +169,16 @@ const creditApi = registerCredit(app, { col, auth, ownerOnly, wrap, bad, broadca
 registerInsights(app, { col, auth, ownerOnly, wrap, getItems, bizDay: () => bizDay(), creditApi });
 
 /* ---------------- public: customer QR menu ---------------- */
+const launchOut = (st) => ({ enabled: !!st?.launchEnabled, launchAt: st?.launchAt || null, launched: !!st?.launched, now: Date.now() });
+
+app.get('/api/launch', wrap(async (req, res) => {
+  res.set('Cache-Control', 'no-store').json(launchOut(await getSettings()));
+}));
+
 app.get('/api/menu', wrap(async (req, res) => {
-  const items = (await getItems()).filter((i) => i.qr && !isOut(i) && !CATS.find((c) => c.id === i.cat)?.staffOnly);
-  res.json({ open: (await dayState()).status === 'open', tableCount: TABLE_COUNT, cats: CATS.filter((c) => !c.staffOnly), items: items.map(itemOut) });
+  const [st, allItems] = await Promise.all([getSettings(), getItems()]);
+  const items = allItems.filter((i) => i.qr && !isOut(i) && !CATS.find((c) => c.id === i.cat)?.staffOnly);
+  res.json({ open: (await dayState()).status === 'open', tableCount: TABLE_COUNT, cats: CATS.filter((c) => !c.staffOnly), items: items.map(itemOut), launch: launchOut(st) });
 }));
 
 // Customer sends a QR order. Every order is kept in qr_orders (the customer's confirmation page
@@ -271,7 +278,7 @@ app.get('/api/state', auth, wrap(async (req, res) => {
   // the rest, the screen sees a newer counter on its next check and reloads again.
   const st = await getSettings();
   const [items, tables, orders] = await Promise.all([getItems(), col('tables').find().toArray(), col('orders').find().sort({ at: 1 }).toArray()]);
-  const settings = { upi: st.upi, wa: st.wa, lastReport: st.lastReport, waAuto: whatsappConfigured(), lastFloat: st.lastFloat || 0, staffCollectCredit: st.staffCollectCredit !== false, creditDueDays: Number.isInteger(st.creditDueDays) ? st.creditDueDays : 7, devTools: DEV_TOOLS };
+  const settings = { upi: st.upi, wa: st.wa, lastReport: st.lastReport, waAuto: whatsappConfigured(), lastFloat: st.lastFloat || 0, staffCollectCredit: st.staffCollectCredit !== false, creditDueDays: Number.isInteger(st.creditDueDays) ? st.creditDueDays : 7, launch: launchOut(st), devTools: DEV_TOOLS };
   // Today's closing, if the cafe was closed (difference only for the owner: staff count "blind").
   const ds = await dayState();
   const c = ds.closing, o = ds.opening;
@@ -667,6 +674,22 @@ app.put('/api/settings', auth, ownerOnly, wrap(async (req, res) => {
     await col('settings').updateOne({ _id: 'cafe' }, { $set: { creditDueDays: v } });
     await broadcast();
     return res.json({ ok: true, value: v });
+  }
+  if (key === 'launch') {
+    const v = req.body?.value || {}, set = {};
+    if (v.enabled !== undefined) set.launchEnabled = Boolean(v.enabled);
+    if (v.launched !== undefined) set.launched = Boolean(v.launched);
+    if (v.launchAt !== undefined) {
+      if (v.launchAt === null || v.launchAt === '') set.launchAt = null;
+      else {
+        const ts = typeof v.launchAt === 'number' ? v.launchAt : Date.parse(String(v.launchAt));
+        if (!Number.isFinite(ts) || ts <= 0) return bad(res, 'Bad launch date/time');
+        set.launchAt = ts;
+      }
+    }
+    await col('settings').updateOne({ _id: 'cafe' }, { $set: set });
+    await broadcast();
+    return res.json({ ok: true, launch: launchOut(await getSettings()) });
   }
   let value = String(req.body?.value ?? '').trim();
   if (!['upi', 'wa', 'ownerPin', 'staffPin'].includes(key)) return bad(res, 'Unknown setting');
