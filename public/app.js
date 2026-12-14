@@ -628,7 +628,7 @@ function render() {
   return shell(viewTables(), 'tables');
 }
 
-const NAV = [['', 'tables', 'Tables', 'grid'], ['credit', 'credit', 'Credit', 'book'], ['stock', 'stock', 'Stock', 'box'], ['report', 'report', 'Report', 'chart'], ['qr', 'qr', 'QR codes', 'qr'], ['settings', 'settings', 'Settings', 'sliders']];
+const NAV = [['', 'tables', 'Tables', 'grid'], ['credit', 'credit', 'Credit', 'book'], ['stock', 'stock', 'Stock', 'box'], ['report', 'report', 'Report', 'chart'], ['qr', 'qr', 'QR code', 'qr'], ['settings', 'settings', 'Settings', 'sliders']];
 const STAFF_NAV = ['tables', 'credit'];
 function shell(html, active, qr) {
   const n = S.pending.length;
@@ -1843,19 +1843,10 @@ document.addEventListener('input', e => {
   if (e.target.id === 'cr-search') { crQ.q = e.target.value; clearTimeout(crTimer); crTimer = setTimeout(async () => { await loadCredit(); const box = $('#cr-list'); if (box) box.innerHTML = creditRows(CR.credits); }, 250); }
 });
 
-/* ---------------- clock, timers, 10 PM reminder ---------------- */
-let snoozeUntil = 0;
+/* ---------------- clock and timers ---------------- */
 setInterval(() => {
   document.querySelectorAll('.clock').forEach(c => { c.textContent = timeStr(new Date()); });
   document.querySelectorAll('[data-since]').forEach(el => { const s = ago(+el.dataset.since); el.textContent = el.closest('.when') ? s + ' ago' : s; });
-  if (role === 'owner' && S && S.dayStatus === 'open' && new Date().getHours() >= S.reportHour && S.settings.lastReport !== dayKey() && Date.now() > snoozeUntil && !$('#modal').innerHTML) {
-    $('#modal').innerHTML = `<div class="overlay"><div class="sheet">
-      <h1>It’s ${hourLabel(S.reportHour)}</h1><p class="sub">Time to count the cash and close the cafe. The report goes to the owner.</p>
-      <div class="row" style="margin-top:16px"><button class="btn ghost" id="later">Later</button>
-      <button class="btn gold" id="sendnow">Close cafe</button></div></div></div>`;
-    $('#later').onclick = () => { snoozeUntil = Date.now() + 30 * 60000; closeModal(); };
-    $('#sendnow').onclick = () => { snoozeUntil = Date.now() + 30 * 60000; openCloseDay(); };
-  }
 }, 20000);
 
 /* ---------------- start ---------------- */

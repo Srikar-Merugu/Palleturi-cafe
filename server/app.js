@@ -116,9 +116,17 @@ async function broadcast() {
 /* ---------------- small helpers ---------------- */
 const app = express();
 app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 app.use(express.json({ limit: '50kb' }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
 app.use('/api', (req, res, next) => connect().then(() => next(), (e) => { console.error(e); res.status(503).json({ error: 'Database not reachable' }); }));
+app.get('/api/health', (req, res) => res.json({ ok: true }));
 
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => { console.error(e); res.status(500).json({ error: 'Server error' }); });
 const bad = (res, msg, code = 400) => res.status(code).json({ error: msg });
