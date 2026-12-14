@@ -546,15 +546,34 @@ const menuUrl = n => location.origin + location.pathname + '#/menu/' + n;
 const upiUrl = amt => `upi://pay?pa=${encodeURIComponent(S.settings.upi)}&pn=${encodeURIComponent('Palleturi Cafe')}&am=${amt}&cu=INR&tn=${encodeURIComponent('Palleturi Cafe bill')}`;
 
 /* ---------------- API ---------------- */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function api(path, { method = 'GET', body } = {}) {
-  let r;
-  try {
-    r = await fetch(path, {
-      method,
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  } catch (e) { throw new Error('No connection. Check the internet.'); }
+  const maxTries = method === 'GET' || body?.key ? 3 : 2;
+  let r, lastErr;
+  for (let i = 0; i < maxTries; i++) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 12000);
+    try {
+      r = await fetch(path, {
+        method,
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: ac.signal,
+      });
+      clearTimeout(timer);
+      lastErr = null;
+      break;
+    } catch (e) {
+      clearTimeout(timer);
+      lastErr = e;
+      if (i < maxTries - 1 && navigator.onLine !== false) await sleep(300 * (i + 1));
+    }
+  }
+  if (lastErr) {
+    const err = new Error(navigator.onLine === false ? 'No internet connection.' : 'Connection hiccup. Please try again.');
+    err.network = true;
+    throw err;
+  }
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && token && path !== '/api/login') { logout(true); throw new Error(j.error || 'Please log in again'); }
   if (!r.ok) { const err = new Error(j.error || 'Something went wrong'); err.status = r.status; err.data = j; throw err; }
@@ -576,7 +595,7 @@ async function refresh() {
     if (parts()[0] === 'credit') await loadCredit();
     // Don't redraw over a modal or over edits that are not saved yet.
     if (!$('#modal').innerHTML && !document.querySelector('button[id^="save-"]:not(:disabled)')) render();
-  } catch (e) { if (token) toast(e.message); }
+  } catch (e) { if (token && (!e.network || navigator.onLine === false)) toast(e.message); }
   refreshing = false;
   if (refreshAgain) { refreshAgain = false; refresh(); }
 }
@@ -602,7 +621,7 @@ function connectEvents() {
     } catch (e) {}
   }, 3000);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && token) refresh(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && token) setTimeout(() => { if (!document.hidden && token) refresh(); }, 250); });
 
 /* ---------------- routing ---------------- */
 function parts() { return (location.hash.slice(1) || '/').split('/').filter(Boolean); }
