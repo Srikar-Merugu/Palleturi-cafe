@@ -521,19 +521,86 @@ function toast(msg) {
   $('#toasts').appendChild(el);
   setTimeout(() => el.remove(), 3200);
 }
-let audio;
-function beep() {
+let audio, audioUnlocked = false;
+let alarmOn = (() => { try { return localStorage.getItem('palleturi.alarm') !== 'off'; } catch (e) { return true; } })();
+let alarmTimer = null;
+const silencedOrders = new Set();
+
+function unlockAudio() {
+  if (audioUnlocked) return;
+  audioUnlocked = true;
   try {
     audio = audio || new (window.AudioContext || window.webkitAudioContext)();
-    [0, .18].forEach(t => {
-      const o = audio.createOscillator(), g = audio.createGain();
-      o.frequency.value = 880; o.connect(g); g.connect(audio.destination);
-      g.gain.setValueAtTime(.18, audio.currentTime + t);
-      g.gain.exponentialRampToValueAtTime(.001, audio.currentTime + t + .15);
-      o.start(audio.currentTime + t); o.stop(audio.currentTime + t + .16);
-    });
+    if (audio.state === 'suspended') audio.resume();
   } catch (e) {}
 }
+document.addEventListener('pointerdown', unlockAudio, { passive: true });
+document.addEventListener('keydown', unlockAudio, { passive: true });
+
+function playOrderChime() {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+    // Loud Zomato/Swiggy-style "trin-trin" bell chime
+    const notes = [
+      [0, 1046.5, .14], [0.15, 1318.5, .14], [0.30, 1568.0, .18],
+      [0.52, 1046.5, .14], [0.67, 1318.5, .14], [0.82, 1568.0, .28],
+    ];
+    for (const [offset, freq, dur] of notes) {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = 'triangle';
+      o.frequency.value = freq;
+      o.connect(g); g.connect(audio.destination);
+      const t = audio.currentTime + offset;
+      g.gain.setValueAtTime(0.42, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      o.start(t); o.stop(t + dur + 0.02);
+    }
+  } catch (e) {}
+}
+
+function speakOrder(o) {
+  try {
+    if (!('speechSynthesis' in window) || !o) return;
+    const place = +o.table === 0 ? 'Parcel' : `Table ${o.table}`;
+    const itemsText = Object.entries(o.lines || {}).map(([id, q]) => `${q} ${item(id)?.name || id}`).join(', ');
+    const msg = new SpeechSynthesisUtterance(`New order, ${place}. ${itemsText}`);
+    msg.lang = 'en-IN';
+    msg.rate = 0.95;
+    msg.pitch = 1.05;
+    msg.volume = 1;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(msg);
+  } catch (e) {}
+}
+
+function ringOrderAlarm(o) {
+  if (!alarmOn || !token) return;
+  playOrderChime();
+  setTimeout(() => { if (alarmOn && token && S?.pending?.some(p => p.id === o.id)) speakOrder(o); }, 1150);
+}
+
+function stopOrderAlarm() {
+  clearInterval(alarmTimer);
+  alarmTimer = null;
+  try { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch (e) {}
+}
+
+function syncOrderAlarm() {
+  if (!token || !alarmOn || !S?.pending?.length) { stopOrderAlarm(); return; }
+  const active = S.pending.filter(o => !silencedOrders.has(o.id));
+  if (!active.length) { stopOrderAlarm(); return; }
+  if (!alarmTimer) {
+    alarmTimer = setInterval(() => {
+      if (!token || !alarmOn || !S?.pending?.length) { stopOrderAlarm(); return; }
+      const list = S.pending.filter(o => !silencedOrders.has(o.id));
+      if (!list.length) { stopOrderAlarm(); return; }
+      ringOrderAlarm(list[list.length - 1]);
+    }, 6500);
+  }
+}
+
+function beep() { playOrderChime(); }
 function drawQRs(root) {
   root.querySelectorAll('[data-qr-text]').forEach(el => {
     el.innerHTML = '';
@@ -589,7 +656,11 @@ async function refresh() {
     const before = S ? new Set(S.pending.map(o => o.id)) : null;
     S = await api('/api/state'); role = S.role; lastRev = S.rev;
     const fresh = before ? S.pending.filter(o => !before.has(o.id) && !handled.has(o.id)) : [];
-    if (fresh.length) { beep(); fresh.forEach(o => toast(`New order from ${tname(o.table)}`)); }
+    if (fresh.length) {
+      fresh.forEach(o => toast(`New order from ${tname(o.table)}`));
+      if (alarmOn) ringOrderAlarm(fresh[fresh.length - 1]);
+    }
+    syncOrderAlarm();
     if (parts()[0] === 'report' && role === 'owner') await loadReport();
     if (parts()[0] === 'stock' && role === 'owner') await loadStock();
     if (parts()[0] === 'credit') await loadCredit();
@@ -656,13 +727,14 @@ function shell(html, active, qr) {
   const nav = NAV.filter(([, id]) => STAFF_NAV.includes(id) || role === 'owner');
   $('#app').innerHTML = `
     <div class="app">
-      <header class="mtop"><img src="assets/logo.png" alt="Palleturi Cafe"><span class="clock">${timeStr(new Date())}</span></header>
+      <header class="mtop"><img src="assets/logo.png" alt="Palleturi Cafe"><button class="btn small ghost" data-act="alarm-toggle" style="margin-left:auto;color:var(--cream);border-color:rgba(255,241,220,.25)" title="Toggle order alarm sound">${ico('bell', 15)} ${alarmOn ? 'Alarm On' : 'Muted'}</button><span class="clock">${timeStr(new Date())}</span></header>
       <aside class="rail" aria-label="Main menu">
         <a class="rail-logo board" href="#/" aria-label="Palleturi Cafe home"><img src="assets/logo.png" alt=""></a>
         <nav>${nav.map(([h, id, label, ic]) => `<a href="#/${h}" class="${active === id ? 'on' : ''}" ${active === id ? 'aria-current="page"' : ''}>${ico(ic, 22)}<span>${label}</span>${id === 'tables' && n ? `<span class="badge">${n}</span>` : ''}</a>`).join('')}</nav>
         <div class="rail-foot">
           <span class="clock">${timeStr(new Date())}</span>
           <span class="who">${esc(S.me?.name || (role === 'owner' ? 'Owner' : 'Staff'))}</span>
+          <button class="rail-alarm" data-act="alarm-toggle" title="Toggle order alarm sound">${ico('bell', 20)}<span>${alarmOn ? 'Alarm On' : 'Muted'}</span></button>
           <button data-act="logout" title="Lock the counter">${ico('lock', 20)}<span>Lock</span></button>
         </div>
       </aside>
@@ -710,7 +782,7 @@ function logout(expired) {
   if (!expired && token) api('/api/logout', { method: 'POST' }).catch(() => {});
   token = null; role = null; S = null; R = null;
   try { localStorage.removeItem('palleturi.token'); } catch (e) {}
-  clearInterval(pollTimer); pollTimer = null;
+  clearInterval(pollTimer); pollTimer = null; stopOrderAlarm(); silencedOrders.clear();
   location.hash = '#/'; render();
 }
 
@@ -731,8 +803,9 @@ function viewTables() {
         ? `<div class="kpi brand"><div class="ico">${ico('chart')}</div><div><div class="k">Today’s sales</div><b>${rs(S.today.total)} <small>· ${S.today.bills} bills</small></b></div></div>`
         : `<div class="kpi"><div class="ico">${ico('clock')}</div><div><div class="k">Longest open bill</div><b>${open.length ? `<span data-since="${oldest}">${ago(oldest)}</span>` : '—'}</b></div></div>`}
     </div>`;
+  const ringing = alarmOn && pend.some(o => !silencedOrders.has(o.id));
   const incoming = pend.length ? `
-    <h2>New QR orders</h2>
+    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px"><h2 style="margin:0">New QR orders</h2>${ringing ? `<button class="btn small ghost" data-act="alarm-silence">Silence alarm</button>` : ''}</div>
     <div class="incoming">${pend.map(o => `
       <div class="order-card">
         <div class="t">${+o.table === 0 ? 'P' : 'T' + o.table}</div>
@@ -999,8 +1072,8 @@ function closeModal() { $('#modal').innerHTML = ''; }
 
 /* ---------------- QR orders ---------------- */
 async function accept(oid) {
-  handled.add(oid);
-  S.pending = S.pending.filter(o => o.id !== oid); render();
+  handled.add(oid); silencedOrders.add(oid);
+  S.pending = S.pending.filter(o => o.id !== oid); syncOrderAlarm(); render();
   const r = await op(() => api(`/api/orders/${oid}/accept`, { method: 'POST' }).catch(e => {
     if (e.data?.canForce && confirm(`${e.message}\n\nAccept anyway?`)) return api(`/api/orders/${oid}/accept`, { method: 'POST', body: { force: true } });
     handled.delete(oid); throw e;
@@ -1008,8 +1081,8 @@ async function accept(oid) {
   if (r) toast(`Added to ${tname(r.table)}`);
 }
 async function reject(oid) {
-  handled.add(oid);
-  S.pending = S.pending.filter(o => o.id !== oid); render();
+  handled.add(oid); silencedOrders.add(oid);
+  S.pending = S.pending.filter(o => o.id !== oid); syncOrderAlarm(); render();
   const r = await op(() => api(`/api/orders/${oid}/reject`, { method: 'POST' }));
   if (r) toast('Order rejected');
 }
@@ -1481,6 +1554,8 @@ document.addEventListener('click', async e => {
     case 'cust-clear': if (PAY) { PAY.cust = null; renderPay(); } return;
     case 'accept': return accept(el.dataset.oid);
     case 'reject': return reject(el.dataset.oid);
+    case 'alarm-toggle': alarmOn = !alarmOn; try { localStorage.setItem('palleturi.alarm', alarmOn ? 'on' : 'off'); } catch (e) {} if (alarmOn) unlockAudio(); syncOrderAlarm(); toast(alarmOn ? 'Order alarm turned on' : 'Order alarm muted'); return render();
+    case 'alarm-silence': (S?.pending || []).forEach(o => silencedOrders.add(o.id)); stopOrderAlarm(); toast('Alarm silenced for current orders'); return render();
     case 'm-add': cart[el.dataset.id] = (cart[el.dataset.id] || 0) + 1; return render();
     case 'm-dec': cart[el.dataset.id]--; if (cart[el.dataset.id] <= 0) delete cart[el.dataset.id]; return render();
     case 'm-send': return sendOrder(t);
