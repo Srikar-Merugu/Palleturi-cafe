@@ -1962,30 +1962,111 @@ setInterval(() => {
 
 /* ---------------- Grand Opening Countdown & Ribbon-Cutting ---------------- */
 let launchActive = false;
-function fireConfetti(canvas) {
+function fireworksAndFlowers(canvas) {
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   const w = canvas.width = window.innerWidth, h = canvas.height = window.innerHeight;
-  const colors = ['#F5A91B', '#FFE08A', '#FFF1DC', '#D43F4A', '#4CC38A'];
-  const pieces = Array.from({ length: 85 }, () => ({
-    x: w * (0.2 + Math.random() * 0.6), y: h * 0.48,
-    vx: (Math.random() - 0.5) * 12, vy: -Math.random() * 13 - 3,
-    sz: 5 + Math.random() * 6, rot: Math.random() * 6, vr: (Math.random() - 0.5) * 0.25,
-    c: colors[Math.floor(Math.random() * colors.length)],
-  }));
+  const fwColors = ['#FFE08A', '#F5A91B', '#FF5E6C', '#4CC38A', '#FFF8E1', '#FF9F43'];
+  const petalColors = ['#FF9E1B', '#E84A5F', '#FFD166', '#FFF5E6', '#F46036'];
+  const rockets = [], sparks = [], petals = [];
+
+  function spawnRocket(xFrac) {
+    rockets.push({
+      x: w * xFrac, y: h + 10,
+      vx: (Math.random() - 0.5) * 1.6, vy: -(9.5 + Math.random() * 4.5),
+      targetY: h * (0.16 + Math.random() * 0.28),
+      color: fwColors[Math.floor(Math.random() * fwColors.length)],
+      trail: [],
+    });
+  }
+  function explode(x, y, color) {
+    const count = 58;
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.15;
+      const spd = 2.2 + Math.random() * 5.2;
+      sparks.push({ x, y, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd, life: 1, decay: 0.012 + Math.random() * 0.01, sz: 2 + Math.random() * 2.4, c: i % 3 === 0 ? '#FFF8E1' : color });
+    }
+  }
+  function spawnPetals(n) {
+    for (let i = 0; i < n; i++) {
+      petals.push({
+        x: Math.random() * w, y: -20 - Math.random() * h * 0.4,
+        vx: (Math.random() - 0.5) * 1.2, vy: 1.4 + Math.random() * 1.9,
+        sway: Math.random() * Math.PI * 2, swSpd: 0.03 + Math.random() * 0.03,
+        rot: Math.random() * 6, vr: (Math.random() - 0.5) * 0.06,
+        rx: 5 + Math.random() * 5, ry: 3 + Math.random() * 3.5,
+        c: petalColors[Math.floor(Math.random() * petalColors.length)],
+      });
+    }
+  }
+
+  // Staggered skyshot bombs + shower of flower petals
+  [0, 320, 680, 1150, 1650, 2250, 2900].forEach((ms, idx) => {
+    setTimeout(() => { if (launchActive) spawnRocket([0.22, 0.78, 0.5, 0.34, 0.66, 0.18, 0.82][idx % 7]); }, ms);
+  });
+  spawnPetals(55);
+  setTimeout(() => { if (launchActive) spawnPetals(45); }, 1400);
+
   let frames = 0;
   function step() {
+    if (!launchActive && frames > 40) return;
     ctx.clearRect(0, 0, w, h);
-    for (const p of pieces) {
-      p.x += p.vx; p.y += p.vy; p.vy += 0.34; p.rot += p.vr;
+
+    // Rockets
+    for (let i = rockets.length - 1; i >= 0; i--) {
+      const r = rockets[i];
+      r.trail.push({ x: r.x, y: r.y });
+      if (r.trail.length > 10) r.trail.shift();
+      r.x += r.vx; r.y += r.vy; r.vy += 0.12;
+      for (let j = 0; j < r.trail.length; j++) {
+        ctx.fillStyle = `rgba(255,224,138,${(j + 1) / r.trail.length * 0.7})`;
+        ctx.beginPath(); ctx.arc(r.trail[j].x, r.trail[j].y, 2.2, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.fillStyle = '#FFF8E1';
+      ctx.beginPath(); ctx.arc(r.x, r.y, 3.2, 0, Math.PI * 2); ctx.fill();
+      if (r.y <= r.targetY || r.vy >= -1.2) { explode(r.x, r.y, r.color); rockets.splice(i, 1); }
+    }
+
+    // Firework sparks
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const s = sparks[i];
+      s.x += s.vx; s.y += s.vy; s.vy += 0.085; s.vx *= 0.985; s.life -= s.decay;
+      if (s.life <= 0) { sparks.splice(i, 1); continue; }
+      ctx.globalAlpha = Math.max(0, s.life);
+      ctx.fillStyle = s.c;
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.sz, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // Falling flower petals
+    for (let i = petals.length - 1; i >= 0; i--) {
+      const p = petals[i];
+      p.sway += p.swSpd; p.x += p.vx + Math.sin(p.sway) * 0.9; p.y += p.vy; p.rot += p.vr;
+      if (p.y > h + 30) { petals.splice(i, 1); continue; }
       ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
-      ctx.fillStyle = p.c; ctx.fillRect(-p.sz / 2, -p.sz / 2, p.sz, p.sz * 0.6);
+      ctx.fillStyle = p.c;
+      ctx.beginPath(); ctx.ellipse(0, 0, p.rx, p.ry, 0, 0, Math.PI * 2); ctx.fill();
       ctx.restore();
     }
-    if (++frames < 130) requestAnimationFrame(step);
+
+    if (++frames < 360) requestAnimationFrame(step);
   }
   requestAnimationFrame(step);
 }
+
+const SCISSORS_SVG = `<svg class="scissors" id="launch-scissors" viewBox="0 0 96 96" fill="none" aria-hidden="true">
+  <g class="blade-top">
+    <path d="M36 42 L10 26 C6 24 8 31 15 35 L38 46 Z" fill="#FFF2B8" stroke="#D99414" stroke-width="1.5"/>
+    <circle cx="68" cy="28" r="11" stroke="#F5A91B" stroke-width="4.5" fill="rgba(58,29,34,.4)"/>
+    <path d="M36 44 L58 32" stroke="#F5A91B" stroke-width="4.5" stroke-linecap="round"/>
+  </g>
+  <g class="blade-bot">
+    <path d="M36 46 L10 62 C6 64 8 57 15 53 L38 42 Z" fill="#FFE08A" stroke="#B87408" stroke-width="1.5"/>
+    <circle cx="68" cy="60" r="11" stroke="#D99414" stroke-width="4.5" fill="rgba(58,29,34,.4)"/>
+    <path d="M36 44 L58 56" stroke="#D99414" stroke-width="4.5" stroke-linecap="round"/>
+  </g>
+  <circle cx="37" cy="44" r="3.2" fill="#3A1D22" stroke="#FFE08A" stroke-width="1.5"/>
+</svg>`;
 
 function openGrandOpening({ targetMs, demo = false, immediateCut = false } = {}) {
   if (launchActive || $('#launch-gate')) return;
@@ -2008,11 +2089,13 @@ function openGrandOpening({ targetMs, demo = false, immediateCut = false } = {})
       <div class="ribbon-wrap" id="ribbon-wrap">
         <div class="ribbon-half left"></div>
         <div class="ribbon-half right"></div>
-        <div class="ribbon-knot" aria-hidden="true">✂️</div>
+        <div class="ribbon-knot" aria-hidden="true"></div>
+        ${SCISSORS_SVG}
       </div>
       <div class="launch-welcome" id="launch-welcome">
-        <h2>Welcome to Palleturi Cafe</h2>
-        <p class="sub" style="color:rgba(255,241,220,.85);margin:0">We are now open! Enjoy fresh chai, coffee &amp; snacks.</p>
+        <div class="wl-sub">Welcome to</div>
+        <h2>Palleturi Cafe</h2>
+        <p class="wl-line">We are now open · Fresh Chai, Coffee &amp; Snacks</p>
       </div>
       ${demo ? `<div class="row" id="launch-demo-btns" style="margin-top:8px">
         <button class="btn gold" id="launch-cut-now">Cut Ribbon Now</button>
@@ -2033,14 +2116,25 @@ function openGrandOpening({ targetMs, demo = false, immediateCut = false } = {})
     cutDone = true;
     clearInterval(tickTimer); clearInterval(pollLTimer);
     if (!demo) { try { localStorage.setItem('palleturi.launchedSeen', '1'); } catch (e) {} }
-    $('#launch-heading').style.display = 'none';
-    $('#launch-timer').style.display = 'none';
     if ($('#launch-demo-btns')) $('#launch-demo-btns').style.display = 'none';
-    $('#ribbon-wrap').classList.add('cut');
-    playOrderChime();
-    fireConfetti($('#launch-confetti'));
-    setTimeout(() => { $('#launch-welcome')?.classList.add('show'); }, 450);
-    setTimeout(cleanup, 3000);
+    const sc = $('#launch-scissors');
+    // 1. Scissors glide in with blades open
+    sc?.classList.add('in');
+    // 2. Scissors snip shut on the ribbon knot
+    setTimeout(() => { sc?.classList.add('snip'); }, 700);
+    // 3. Ribbon splits + skyshot fireworks + flower petals + chime
+    setTimeout(() => {
+      $('#launch-heading').style.display = 'none';
+      $('#launch-timer').style.display = 'none';
+      $('#ribbon-wrap')?.classList.add('cut');
+      sc?.classList.add('out');
+      playOrderChime();
+      fireworksAndFlowers($('#launch-confetti'));
+    }, 980);
+    // 4. Slow royal "Welcome to Palleturi Cafe" reveal
+    setTimeout(() => { $('#launch-welcome')?.classList.add('show'); }, 1450);
+    // 5. Fade into the live website
+    setTimeout(cleanup, 6200);
   }
 
   if (demo) {
@@ -2048,7 +2142,7 @@ function openGrandOpening({ targetMs, demo = false, immediateCut = false } = {})
     $('#launch-close-demo').onclick = cleanup;
   }
 
-  if (immediateCut) { setTimeout(triggerCut, 350); return; }
+  if (immediateCut) { setTimeout(triggerCut, 300); return; }
 
   function updateTick() {
     const diff = Math.max(0, (targetMs || Date.now()) - Date.now());
