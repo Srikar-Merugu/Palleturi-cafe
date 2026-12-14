@@ -31,12 +31,12 @@
   --c-tea: #F5A91B; --c-snacks: #EE8A3C; --c-drinks: #4DB6AC; --c-cookies: #C99A6B; --c-cig: #9B8F89;
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; }
+html, body { margin: 0; touch-action: manipulation; }
 body { background: var(--bg); color: var(--text); font-family: var(--sans); -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent; }
-button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; }
+button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; touch-action: manipulation; }
 button:disabled { opacity: .45; cursor: default; }
-input, select { font: inherit; }
-a { color: inherit; }
+input, select, textarea { font: inherit; font-size: 16px; touch-action: manipulation; }
+a { color: inherit; touch-action: manipulation; }
 :focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .i { flex: none; display: block; }
 .serif { font-family: var(--serif); letter-spacing: .04em; }
